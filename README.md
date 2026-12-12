@@ -150,6 +150,7 @@ The plugin in [`plugin/`](plugin/) has these parts:
 | `PostToolUse` hook | Records which Claude session works on the plan, so other sessions' Stop hooks leave it alone |
 | `SessionStart` hook | Puts the open plan in Claude's context |
 | `/ppd:plan <task>` | Plans the task with proof, then works through it |
+| `/ppd:resume [plan id]` | Links this Claude session to an existing plan (the active one, or the one you name, which becomes active) and carries on from its next step. Its `UserPromptExpansion` hook does the linking, and that hook only runs when you type the command, so Claude can't switch plans with it |
 | `ppd` skill | Explains to Claude how to plan, prove and finish |
 
 ## The CLI
@@ -191,7 +192,7 @@ Commands:
   approve   (Person) approve a step yourself and mark it done (step 0: validate every step's proof)
   reopen    (Person) send a step back to the agent with what is missing (step 0: send the proof definitions back)
   mcp       Serve the plan as MCP tools on stdin/stdout
-  hook      Claude Code hook handler: stop, guard, touch or session-start (reads the hook JSON on stdin)
+  hook      Claude Code hook handler: stop, guard, touch, resume or session-start (reads the hook JSON on stdin)
   guide     Print instructions for coding agents (paste into AGENTS.md or CLAUDE.md)
   help      Print this message or the help of the given subcommand(s)
 
@@ -286,7 +287,7 @@ These are the results of an audit of the app. Windows is out of scope for now.
 - **Only commands were re-checked.** `ppd verify` now also compares each proof file with the copy ppd
   kept, and looks up each proof commit. A changed or missing file or commit reopens the step.
 - **No session binding.** A plan now records the Claude sessions that work on it. Another session's Stop
-  hook leaves it alone.
+  hook leaves it alone. To move a new session onto a plan, type `/ppd:resume [plan id]` in it.
 - **No file locking.** Every write now takes `.ppd/lock`, so the TUI and parallel agents don't lose each
   other's updates. A lock older than 30 seconds is treated as stale.
 - **Missing features:** you can remove a step (`ppd remove N`, person only), search in the viewer (`/`,

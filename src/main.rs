@@ -149,7 +149,7 @@ enum Cmd {
     },
     /// Serve the plan as MCP tools on stdin/stdout
     Mcp,
-    /// Claude Code hook handler: stop, guard, touch or session-start (reads the hook JSON on stdin)
+    /// Claude Code hook handler: stop, guard, touch, resume or session-start (reads the hook JSON on stdin)
     Hook { event: String },
     /// Print instructions for coding agents (paste into AGENTS.md or CLAUDE.md)
     Guide,

@@ -35,6 +35,18 @@
         ]
       }
     ],
+    "UserPromptExpansion": [
+      {
+        "matcher": "ppd:resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ppd hook resume",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "mcp__.*ppd.*|Bash",

@@ -489,3 +489,50 @@ fn plugin_version_matches_the_binary() {
     let manifest: Value = serde_json::from_str(include_str!("../plugin/.claude-plugin/plugin.json")).unwrap();
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"), "bump plugin.json with Cargo.toml");
 }
+
+#[test]
+fn the_person_relinks_a_session_to_an_existing_plan_with_ppd_resume() {
+    let d = TempDir::new().unwrap();
+    ok(&d, &["plan", "First", "a :: a.txt exists"]);
+    validate(&d);
+    std::fs::write(d.path().join("a.txt"), "x").unwrap();
+    ok(&d, &["prove", "1", "--file", "a.txt"]);
+    ok(&d, &["done", "1"]);
+    let first = ok(&d, &["plans"])
+        .lines()
+        .find(|l| l.contains("First"))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    ok(&d, &["plan", "Second", "c"]);
+    let touched = json!({ "session_id": "old", "tool_name": "Bash", "tool_input": { "command": "ppd status" } });
+    hook(&d, "touch", touched);
+    let resume = |args: &str| {
+        hook(
+            &d,
+            "resume",
+            json!({ "session_id": "new", "command_name": "ppd:resume", "command_args": args, "prompt": format!("/ppd:resume {args}") }),
+        )
+        .unwrap()
+    };
+    // a new session that never touched the plan is not kept at it, until the person links it
+    assert_eq!(hook(&d, "stop", json!({ "session_id": "new" })), None);
+    let out = resume(&first);
+    let ctx = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(ctx.contains("now works on plan \"First\""), "{ctx}");
+    assert!(ok(&d, &["status"]).contains("First"), "the plan became active");
+    ok(&d, &["add", "b :: b.txt exists"]);
+    assert_eq!(hook(&d, "stop", json!({ "session_id": "new" })).unwrap()["decision"], "block");
+    // no id: the active plan
+    let out =
+        hook(&d, "resume", json!({ "session_id": "third", "command_name": "ppd:resume", "command_args": "" })).unwrap();
+    assert!(out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("\"First\""));
+    // an unknown id is refused, and the command doesn't reach Claude
+    let out = resume("zzzz");
+    assert_eq!(out["decision"], "block");
+    assert!(out["reason"].as_str().unwrap().contains("no plan zzzz"), "{out}");
+    // other commands are left alone
+    assert_eq!(hook(&d, "resume", json!({ "session_id": "x", "command_name": "ppd:plan", "command_args": "" })), None);
+}

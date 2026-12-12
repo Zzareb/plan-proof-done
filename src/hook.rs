@@ -163,6 +163,25 @@ pub fn session_start(input: &Value) -> Result<Option<Value>> {
     }})))
 }
 
+/// `/ppd:resume [plan]`, typed by the person (UserPromptExpansion only fires for typed commands, never
+/// for Claude's own tool calls): link this session to the plan and give Claude its state.
+pub fn resume(input: &Value) -> Result<Option<Value>> {
+    let name = input["command_name"].as_str().unwrap_or_default();
+    if !(name == "ppd:resume" || name.ends_with(":resume") && name.contains("ppd")) {
+        return Ok(None);
+    }
+    let id = input["command_args"].as_str().unwrap_or_default().split_whitespace().next().unwrap_or_default();
+    let session = input["session_id"].as_str().unwrap_or_default();
+    let store = store_for(input)?;
+    Ok(Some(match ops::resume(&store, id, session) {
+        Ok(text) => json!({
+            "systemMessage": text.lines().next().unwrap_or_default(),
+            "hookSpecificOutput": { "hookEventName": "UserPromptExpansion", "additionalContext": text },
+        }),
+        Err(e) => json!({ "decision": "block", "reason": format!("ppd: {e:#}") }),
+    }))
+}
+
 /// Run hook `event` on `stdin`, print its answer. Hooks never fail the session: errors go to stderr.
 pub fn run(event: &str, stdin: &str) -> Result<i32> {
     let input: Value = serde_json::from_str(stdin).unwrap_or(Value::Null);
@@ -171,7 +190,8 @@ pub fn run(event: &str, stdin: &str) -> Result<i32> {
         "guard" | "pre-tool-use" => guard(&input),
         "session-start" => session_start(&input),
         "touch" => touch(&input),
-        other => anyhow::bail!("unknown hook {other:?} (stop, guard, session-start, touch)"),
+        "resume" => resume(&input),
+        other => anyhow::bail!("unknown hook {other:?} (stop, guard, session-start, touch, resume)"),
     };
     match out {
         Ok(Some(v)) => println!("{v}"),

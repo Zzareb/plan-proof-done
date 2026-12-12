@@ -13,4 +13,5 @@ First release.
 - Writes take a lock, so parallel agents do not lose each other's updates.
 - `ppd verify` re-runs commands and checks that proven files and commits are still there and unchanged.
 - Plans bind to the Claude sessions that work on them, so another session's Stop hook leaves them alone.
+- `/ppd:resume [plan id]` links a new Claude session to an existing plan.
 - Linux and macOS release binaries and `install.sh`.

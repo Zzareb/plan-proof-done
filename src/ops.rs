@@ -547,6 +547,40 @@ pub fn remove(store: &Store, id: u32) -> Result<String> {
 }
 
 /// Remember that a Claude Code session works on the active plan (PostToolUse hook).
+/// The person typed `/ppd:resume [plan]` in a Claude session: make that plan active (the active one
+/// when no id is given) and link the session to it, so its Stop hook keeps it at the plan.
+pub fn resume(store: &Store, id: &str, session: &str) -> Result<String> {
+    let _lock = store.lock()?;
+    let mut plan = if id.is_empty() {
+        store.require()?
+    } else {
+        let plans = store.list()?;
+        let matches: Vec<&Plan> = plans.iter().filter(|p| p.id.starts_with(id)).collect();
+        match matches.as_slice() {
+            [p] => (*p).clone(),
+            [] => bail!("no plan {id}. The plans are:\n{}", plan_list(&plans)),
+            _ => bail!("{id} matches {} plans; give more of the id", matches.len()),
+        }
+    };
+    if plan.tampered {
+        bail!("plan \"{}\" was changed outside ppd; check it, then run `ppd trust` in a terminal", plan.title);
+    }
+    store.set_active(&plan.id)?;
+    if !session.is_empty() && !plan.sessions.iter().any(|s| s == session) {
+        plan.sessions.push(session.to_string());
+        if plan.sessions.len() > 20 {
+            plan.sessions.remove(0);
+        }
+        store.save(&plan)?;
+    }
+    let next = next_action(&plan).unwrap_or_else(|| "Every step is done.".into());
+    Ok(format!("This session now works on plan \"{}\" ({}).\n\n{}\n\n{next}", plan.title, plan.id, render(&plan)))
+}
+
+fn plan_list(plans: &[Plan]) -> String {
+    plans.iter().map(|p| format!("  {}  {}", p.id, p.title)).collect::<Vec<_>>().join("\n")
+}
+
 pub fn touch(store: &Store, session: &str) -> Result<()> {
     if session.is_empty() {
         return Ok(());

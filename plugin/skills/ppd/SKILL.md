@@ -62,6 +62,8 @@ person's decision.
   from before the reopen no longer count.
 - `verify` re-checks the proofs of done steps (re-runs commands, compares files with
   the copies ppd kept, looks up commits); a step whose proof no longer holds is reopened.
+- A new session picks up a plan when the person types `/ppd:resume [plan id]`, or when you
+  first call a ppd tool on the active plan. Switching to another plan is the person's call.
 - If ppd says the plan was changed outside ppd, stop and tell the person: only they can
   check it and run `ppd trust`.
 - A step that no longer belongs in the plan: block it with the reason, and the person

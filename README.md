@@ -2,6 +2,10 @@
 
 **Plans for coding agents where every step needs proof of done.**
 
+In agentic workflows you rely more and more on features and proof, and less on reading the code. So the
+plan, and what proves each step of it, is where you keep control. ppd makes proving the plan part of
+the work.
+
 Claude writes the plan as steps, each with what will prove it is done, and you validate that definition
 (step 0) before any step can be marked done. It can't mark a step done until
 `ppd` itself has checked the proof: a command that ppd ran and that exited 0, a file that changed during

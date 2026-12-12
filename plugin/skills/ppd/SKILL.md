@@ -42,7 +42,9 @@ person's decision.
    (`--commit REV`). Add `outputs` (`--output PATH`, repeatable) for files the
    command writes, such as reports or screenshots: each must be written by that
    run, and ppd keeps a copy. ppd runs commands itself in the project root and
-   keeps the exit code and the full output. A failing run is recorded too, and
+   keeps the exit code and the full output. Through MCP, `prove` only runs a
+   step's validated check; any other command goes through Bash
+   (`ppd prove N --cmd "..."`), where the person's permission settings apply. A failing run is recorded too, and
    blocks `done` until a later run passes. A `note` is context for the person,
    never proof on its own. Files and commits from before the plan don't count.
 4. `step_done` (`ppd done N`). If it is refused, read why, fix it, prove again.
@@ -50,13 +52,18 @@ person's decision.
 
 ### Rules
 
-- Don't edit `.ppd/` by hand, and don't run `ppd approve`, `ppd reopen`, `ppd open`,
-  `ppd validate` or `ppd plan --force`: those are for the person (they need a terminal, and the
+- Don't edit `.ppd/` by hand or touch ppd's signing key, and don't run `ppd approve`,
+  `ppd reopen`, `ppd open`, `ppd validate`, `ppd remove`, `ppd trust` or `ppd plan --force`:
+  those are for the person (they need a terminal, and the
   plugin's hooks refuse them). If a plan is unfinished, finish it or block the
   steps you cannot do; you cannot start another plan over it.
 - While steps are open, the Stop hook sends you back to work, naming the next step.
 - A step the person reopened shows their note: address it, then prove again; proofs
   from before the reopen no longer count.
-- `verify` re-runs the command proofs of done steps; a step whose proof now fails is
-  reopened.
+- `verify` re-checks the proofs of done steps (re-runs commands, compares files with
+  the copies ppd kept, looks up commits); a step whose proof no longer holds is reopened.
+- If ppd says the plan was changed outside ppd, stop and tell the person: only they can
+  check it and run `ppd trust`.
+- A step that no longer belongs in the plan: block it with the reason, and the person
+  can remove it.
 - When done, summarize each step with its proof.

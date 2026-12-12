@@ -56,7 +56,7 @@ fn tools() -> Vec<Value> {
         "inputSchema": { "type": "object", "required": ["step"], "properties": {
             "step": step_prop(),
                     "check": prop("boolean", "Run the step's own check command (preferred when the step has one)"),
-            "command": prop("string", "Shell command that proves the step, e.g. `cargo test parser`"),
+            "command": prop("string", "A command the person validated as some step's check. Any other command: run `ppd prove N --cmd ...` through Bash, so Claude Code asks for permission"),
             "outputs": { "type": "array", "items": { "type": "string" }, "description": "With command or check: files the command writes (report.json, results.csv, screenshot.png...). Each must be written by this run; ppd keeps a copy for the person to review" },
             "timeout_secs": prop("integer", "Kill the command after this many seconds (default 600)"),
             "file": prop("string", "Path relative to the project root"),
@@ -115,8 +115,34 @@ fn call_tool(store: &Store, name: &str, a: &Value) -> Result<String> {
         "step_define" => ops::define(store, step_arg(a)?, str_arg(a, "done_when")?, a["check"].as_str()),
         "step_start" => ops::start(store, step_arg(a)?),
         "prove" => {
+            // ppd runs MCP commands without Claude Code's Bash permission prompt, so only commands the
+            // person validated (a step's check) run here; anything else goes through Bash.
+            let plan = store.require()?;
+            let validated =
+                |c: &str| plan.steps.iter().any(|s| s.validated_at.is_some() && s.check.as_deref() == Some(c));
+            let via_bash = |c: &str| {
+                format!(
+                    "the person has not validated `{c}` as a step's check, so the prove tool will not run it. \
+                     Run it through Bash instead, where Claude Code asks for permission: ppd prove {} --cmd '{c}'",
+                    a["step"]
+                )
+            };
             if a["check"].as_bool() == Some(true) {
+                let step = plan.step(step_arg(a)?)?;
+                if let (Some(c), None) = (&step.check, step.validated_at) {
+                    bail!(
+                        "the person has not validated step {}'s check `{c}` yet, so the prove tool will not run it. \
+                         Run it through Bash, where Claude Code asks for permission: ppd prove {} --check",
+                        step.id,
+                        step.id
+                    );
+                }
                 return ops::prove(store, step_arg(a)?, &Offer::Check { outputs: strings(a, "outputs") });
+            }
+            if let Some(c) = a["command"].as_str() {
+                if !validated(c.trim()) {
+                    bail!("{}", via_bash(c.trim()));
+                }
             }
             let given: Vec<&str> =
                 ["command", "file", "commit", "note"].into_iter().filter(|k| a[*k].is_string()).collect();

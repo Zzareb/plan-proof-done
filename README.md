@@ -93,6 +93,14 @@ Good `done_when` and `check` pairs:
 ## Install
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/Zzareb/plan-proof-done/main/install.sh | bash
+```
+
+The script downloads a prebuilt binary from the latest release (Linux or macOS, x86_64 or arm64), checks
+its SHA-256 and, when `gh` is signed in, its build attestation. Where none fits, it builds with cargo. Then
+it offers to install the Claude Code plugin. From a clone, `./install.sh` builds that checkout. By hand:
+
+```bash
 cargo install --git https://github.com/Zzareb/plan-proof-done      # needs Rust 1.88+
 claude plugin marketplace add Zzareb/plan-proof-done
 claude plugin install ppd@plan-proof-done
@@ -111,7 +119,7 @@ Run `ppd` in a pane next to Claude. It follows the active plan live.
 | **Step 0**: what proves each step, as Claude wrote it; `?` marks a step you haven't validated | `a` validate them all · `x` send them back with a note |
 | **Plan**: steps on the left; the step, its proofs and a preview of the selected proof on the right | `j`/`k` step · `Enter`/`Tab` go to its proofs · `a` approve · `x` send back with a note · `v` re-run its command proofs · `p` plans |
 | **Proofs** | `j`/`k` proof or file · `Enter` open it · `Esc` back to steps |
-| **Viewer**: one proof file, full screen | `j`/`k` scroll · `d`/`u` half page · `g`/`G` top/end · `o` open in the system viewer · `Esc` back |
+| **Viewer**: one proof file, full screen | `j`/`k` scroll · `d`/`u` half page · `g`/`G` top/end · `/` search · `n`/`N` next/previous match · `o` open in the system viewer · `Esc` back |
 
 The viewer shows each file in a useful form:
 
@@ -138,7 +146,8 @@ The plugin in [`plugin/`](plugin/) has these parts:
 | --- | --- |
 | MCP server (`ppd mcp`) | `plan_create`, `plan_list`, `plan_status`, `step_add`, `step_define`, `step_start`, `prove`, `step_done`, `step_block`, `verify` |
 | `Stop` hook | Keeps Claude working while steps are open, and names the next step (or tells Claude to revise step 0 when you sent it back). It lets Claude stop when every open step is proven and only waits for your validation, and tells you so. After 3 reminders in a row with no progress (`PPD_MAX_STOP_BLOCKS`), it lets Claude stop and tells you. Notes don't count as progress. |
-| `PreToolUse` hook | Refuses edits to `.ppd/`, and refuses the person-only commands (`ppd approve`, `reopen`, `open`, `validate`) |
+| `PreToolUse` hook | Refuses edits to `.ppd/`, reading the signing key, and the person-only commands (`ppd approve`, `reopen`, `open`, `validate`, `remove`, `trust`) |
+| `PostToolUse` hook | Records which Claude session works on the plan, so other sessions' Stop hooks leave it alone |
 | `SessionStart` hook | Puts the open plan in Claude's context |
 | `/ppd:plan <task>` | Plans the task with proof, then works through it |
 | `ppd` skill | Explains to Claude how to plan, prove and finish |
@@ -172,15 +181,17 @@ Commands:
   status    The plan, every step, its status and proofs
   define    Rewrite what proves a step (its done-when and check); the person must validate it again
   validate  (Person) validate what proves each step (step 0), so the steps can be marked done
+  remove    (Person) remove a step from the plan
+  trust     (Person) accept the plan as it is after it was changed outside ppd, and sign it again
   start     Mark a step as the one being worked on
   prove     Attach proof to a step (exactly one of --check, --cmd, --file, --commit, --note)
   done      Mark a step done; refused without passing proof
   block     Mark a step blocked, with the reason
-  verify    Re-run command proofs (of done steps, or the given ones); a failure reopens the step
+  verify    Re-check proofs (of done steps, or the given ones): re-run commands, compare files, look up commits; a failure reopens the step
   approve   (Person) approve a step yourself and mark it done (step 0: validate every step's proof)
   reopen    (Person) send a step back to the agent with what is missing (step 0: send the proof definitions back)
   mcp       Serve the plan as MCP tools on stdin/stdout
-  hook      Claude Code hook handler: stop, guard or session-start (reads the hook JSON on stdin)
+  hook      Claude Code hook handler: stop, guard, touch or session-start (reads the hook JSON on stdin)
   guide     Print instructions for coding agents (paste into AGENTS.md or CLAUDE.md)
   help      Print this message or the help of the given subcommand(s)
 
@@ -204,7 +215,7 @@ EXAMPLES
   ppd plans                                   every plan, the active one marked
   ppd show 3                                  a step's proofs and their files
   ppd show 3 1 --file 2                       print one proof file
-  ppd verify                                  re-run the command proofs of done steps
+  ppd verify                                  re-check the proofs of done steps
   ppd mcp                                     serve the plan as MCP tools
   claude mcp add ppd -- ppd mcp               use it from Claude Code without the plugin
 ```
@@ -238,14 +249,16 @@ Options:
 .ppd/
   .gitignore           "*": proof output can contain secrets, so .ppd/ stays out of git by default
   active               the id of the plan the agent works on
-  plans/<id>.json      one file per plan: steps, statuses, proofs
+  plans/<id>.json      one file per plan: steps, statuses, proofs, the sessions working on it
+  plans/<id>.sig       the plan's signature (HMAC-SHA256 with your local key)
   artifacts/           copies of proof files and full command logs, named by hash
+  lock                 held for a moment while a plan is written
+~/.config/ppd/key      the signing key, created on first use (mode 600; $PPD_KEY_FILE overrides it)
 ```
 
 ## Known gaps
 
-These are the results of an audit of the current version. The items marked **fixed** were fixed in this
-change.
+These are the results of an audit of the app. Windows is out of scope for now.
 
 **Fixed**
 
@@ -254,36 +267,39 @@ change.
 - Files and commits from before the plan counted as proof. They now have to be newer than the plan.
 - Claude wrote the checks it then had to pass. What proves each step is now step 0, and you validate it
   before any step can be done.
-- Claude could run `ppd approve` / `reopen` through Bash. These commands, plus `open` and `plan --force`,
-  now need a real terminal, and the guard hook refuses them as well.
+- Claude could run person-only commands (`approve`, `reopen`, `validate`, `open`, `remove`, `trust`,
+  `plan --force`) through Bash. They now need a real terminal, and the guard hook refuses them as well.
 - Claude could escape an unfinished plan by creating a new one with `force`. The MCP server no longer
   offers `force`. Only the person can set a plan aside.
-- A timed-out command left its child processes running, and ppd could hang waiting on them. ppd now kills
-  the whole process group.
+- A timed-out command left its child processes running. ppd now kills the whole process group.
 - Proof output could be committed by accident. `.ppd/.gitignore` now keeps it out of git.
-- Claude could stay in the Stop hook loop forever by adding notes. Notes no longer reset the hook's
-  reminder count.
+- Claude could stay in the Stop hook loop forever by adding notes. Notes no longer reset the reminder count.
 - Proof files changed after the proof was given. ppd now keeps a copy, and the copy is what you review.
+- **A script could rewrite the plan file.** Every plan is now signed with a key in your home folder. A plan
+  changed outside ppd is refused, with a warning in the TUI, at session start and in the Stop hook, until
+  you check it and run `ppd trust`. The guard hook also stops Claude reading the key.
+- **MCP command proofs skipped Claude Code's Bash permission prompt.** The MCP `prove` tool now only runs a
+  step's validated `check`. Any other command has to go through Bash (`ppd prove N --cmd ...`), where
+  Claude Code asks you first.
+- **Blocking every step ended the Stop hook silently.** Claude still stops, since it may need you, but the
+  hook now shows you every blocked step and its reason.
+- **Only commands were re-checked.** `ppd verify` now also compares each proof file with the copy ppd
+  kept, and looks up each proof commit. A changed or missing file or commit reopens the step.
+- **No session binding.** A plan now records the Claude sessions that work on it. Another session's Stop
+  hook leaves it alone.
+- **No file locking.** Every write now takes `.ppd/lock`, so the TUI and parallel agents don't lose each
+  other's updates. A lock older than 30 seconds is treated as stale.
+- **Missing features:** you can remove a step (`ppd remove N`, person only), search in the viewer (`/`,
+  `n`, `N`), and install a prebuilt binary (`install.sh`, built by the release workflow).
 
 **Still open**
 
-- **The plan file isn't tamper-proof.** The guard hook blocks Claude's edit tools and obvious shell
-  commands on `.ppd/`, but a script (for example `python -c ...`) could still rewrite it. Signing each
-  proof with a key Claude can't read would close this.
-- **MCP command proofs skip Claude Code's Bash permission prompt.** A command given to the `prove` tool is
-  run by ppd. If you've allowed that tool once, any command goes through. Restricting MCP commands to
-  approved `check` commands would fix this.
-- **Blocking every step ends the Stop hook loop.** That's by design, since Claude may genuinely need you,
-  but the reasons are only shown in the TUI and in `ppd status`.
-- **Only file and command proofs are re-checked.** `ppd verify` re-runs commands. File and commit proofs
-  aren't re-checked against the current tree.
-- **There's no session binding.** An unfinished plan nags every Claude session in that repository, even
-  one working on something else.
-- **There's no file locking.** The TUI and Claude write the plan with atomic renames, but two writes at
-  the same moment can lose one update.
-- **Missing features:** removing or reordering steps; ready-made binaries
-  and a release workflow (install currently needs cargo); Windows support (`sh`, process groups);
-  inline images through the kitty or iTerm protocols; search in the viewer.
+- **The signature stops casual edits, not a determined agent.** The key is a file your user account can
+  read. The guard hook stops Claude's tools from naming it, but a script that finds it some other way could
+  sign a forged plan. A key held by a separate process or the OS keychain would close this.
+- **Reordering steps** isn't supported. Remove and add instead.
+- **Inline images** use colored half blocks. The kitty and iTerm image protocols would show them sharper.
+- **Windows** isn't supported (`sh`, process groups, `/dev/urandom`).
 
 ## Development
 

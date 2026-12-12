@@ -225,7 +225,10 @@ fn stop_hook_blocks_while_steps_are_open_then_gives_up_without_progress() {
     ok(&d, &["block", "1", "need", "the", "API", "key"]);
     assert_eq!(hook(&d, "stop", json!({})).unwrap()["decision"], "block");
     ok(&d, &["block", "2", "waiting"]);
-    assert_eq!(hook(&d, "stop", json!({})), None, "only blocked steps left");
+    let out = hook(&d, "stop", json!({})).unwrap();
+    assert!(out.get("decision").is_none(), "only blocked steps left: {out}");
+    let msg = out["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("API key") && msg.contains("waiting"), "{msg}");
 }
 
 #[test]
@@ -342,4 +345,147 @@ fn guide_prints_the_skill_body() {
     let d = TempDir::new().unwrap();
     let g = ok(&d, &["guide"]);
     assert!(g.starts_with("## Plans with proof of done"));
+}
+
+fn store(d: &TempDir) -> plan_proof_done::plan::Store {
+    plan_proof_done::plan::Store::at(d.path())
+}
+
+fn plan_file(d: &TempDir) -> std::path::PathBuf {
+    let id = std::fs::read_to_string(d.path().join(".ppd/active")).unwrap();
+    d.path().join(format!(".ppd/plans/{}.json", id.trim()))
+}
+
+#[test]
+fn a_plan_edited_outside_ppd_is_detected_until_the_person_trusts_it() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    let f = plan_file(&d);
+    let text = std::fs::read_to_string(&f).unwrap().replacen("\"pending\"", "\"done\"", 1);
+    std::fs::write(&f, text).unwrap();
+    assert!(err(&d, &["status"]).contains("changed outside ppd"));
+    assert!(err(&d, &["done", "2"]).contains("changed outside ppd"));
+    let stop = hook(&d, "stop", json!({})).unwrap();
+    assert!(stop["systemMessage"].as_str().unwrap().contains("changed outside ppd"), "{stop}");
+    assert!(err(&d, &["trust"]).contains("needs a terminal"));
+    plan_proof_done::ops::trust(&store(&d)).unwrap();
+    ok(&d, &["status"]);
+}
+
+#[test]
+fn concurrent_writers_do_not_lose_updates() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    let kids: Vec<_> = (0..8)
+        .map(|i| {
+            Command::new(env!("CARGO_BIN_EXE_ppd"))
+                .args(["add", &format!("extra {i}")])
+                .env("PPD_ROOT", d.path())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut k in kids {
+        assert!(k.wait().unwrap().success());
+    }
+    let st: Value = serde_json::from_str(&ok(&d, &["status", "--json"])).unwrap();
+    assert_eq!(st["steps"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn the_prove_tool_only_runs_commands_the_person_validated() {
+    let d = TempDir::new().unwrap();
+    ok(&d, &["plan", "T", "A :: the check passes :: true"]);
+    let call = |id: u32, args: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "prove", "arguments": args } });
+    let run = |msgs: &[Value]| -> Vec<Value> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ppd"))
+            .arg("mcp")
+            .env("PPD_ROOT", d.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input: String = msgs.iter().map(|m| format!("{m}\n")).collect();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let r = run(&[call(1, json!({ "step": 1, "check": true })), call(2, json!({ "step": 1, "command": "rm -rf x" }))]);
+    assert_eq!(r[0]["result"]["isError"], true, "check not validated yet");
+    let text = r[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("through Bash"), "{text}");
+    validate(&d);
+    let r = run(&[call(1, json!({ "step": 1, "check": true })), call(2, json!({ "step": 1, "command": "true" }))]);
+    assert_eq!(r[0]["result"]["isError"], false);
+    assert_eq!(r[1]["result"]["isError"], false, "the validated check, given as a command");
+}
+
+#[test]
+fn the_stop_hook_only_keeps_sessions_that_worked_on_the_plan() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    assert_eq!(hook(&d, "stop", json!({ "session_id": "other" })).unwrap()["decision"], "block", "unclaimed plan");
+    let touched = json!({ "session_id": "A", "tool_name": "Bash", "tool_input": { "command": "ppd status" } });
+    assert_eq!(hook(&d, "touch", touched), None);
+    assert_eq!(hook(&d, "stop", json!({ "session_id": "B" })), None, "B never worked on it");
+    assert_eq!(hook(&d, "stop", json!({ "session_id": "A" })).unwrap()["decision"], "block");
+}
+
+#[test]
+fn the_stop_hook_tells_the_person_why_steps_are_blocked() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    ok(&d, &["block", "1", "need", "the", "API", "key"]);
+    ok(&d, &["block", "2", "waiting", "on", "1"]);
+    let out = hook(&d, "stop", json!({})).unwrap();
+    let msg = out["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("need the API key") && msg.contains("waiting on 1"), "{msg}");
+}
+
+#[test]
+fn verify_rechecks_files() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    std::fs::write(d.path().join("out.txt"), "hi").unwrap();
+    ok(&d, &["prove", "1", "--file", "out.txt"]);
+    ok(&d, &["done", "1"]);
+    assert!(ok(&d, &["verify"]).contains("out.txt unchanged"));
+    std::fs::write(d.path().join("out.txt"), "changed").unwrap();
+    assert!(ok(&d, &["verify"]).contains("changed since it was proven"));
+    std::fs::remove_file(d.path().join("out.txt")).unwrap();
+    let out = ok(&d, &["verify"]);
+    assert!(out.contains("out.txt is gone") && out.contains("reopened"), "{out}");
+}
+
+#[test]
+fn only_the_person_removes_steps() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    assert!(err(&d, &["remove", "2"]).contains("needs a terminal"));
+    plan_proof_done::ops::remove(&store(&d), 2).unwrap();
+    assert!(!ok(&d, &["status"]).contains("Make tests pass"));
+}
+
+#[test]
+fn the_guard_keeps_claude_away_from_the_signing_key() {
+    let d = TempDir::new().unwrap();
+    let deny = |v: Option<Value>| v.map(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny").unwrap_or(false);
+    assert!(deny(hook(
+        &d,
+        "guard",
+        json!({ "tool_name": "Read", "tool_input": { "file_path": "/home/x/.config/ppd/key" } })
+    )));
+    assert!(deny(hook(
+        &d,
+        "guard",
+        json!({ "tool_name": "Bash", "tool_input": { "command": "cat ~/.config/ppd/key" } })
+    )));
+    assert!(deny(hook(&d, "guard", json!({ "tool_name": "Bash", "tool_input": { "command": "ppd trust" } }))));
+}
+
+#[test]
+fn plugin_version_matches_the_binary() {
+    let manifest: Value = serde_json::from_str(include_str!("../plugin/.claude-plugin/plugin.json")).unwrap();
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"), "bump plugin.json with Cargo.toml");
 }

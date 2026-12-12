@@ -35,7 +35,7 @@ EXAMPLES
   ppd plans                                   every plan, the active one marked
   ppd show 3                                  a step's proofs and their files
   ppd show 3 1 --file 2                       print one proof file
-  ppd verify                                  re-run the command proofs of done steps
+  ppd verify                                  re-check the proofs of done steps
   ppd mcp                                     serve the plan as MCP tools
   claude mcp add ppd -- ppd mcp               use it from Claude Code without the plugin";
 
@@ -117,6 +117,10 @@ enum Cmd {
     },
     /// (Person) validate what proves each step (step 0), so the steps can be marked done
     Validate,
+    /// (Person) remove a step from the plan
+    Remove { step: u32 },
+    /// (Person) accept the plan as it is after it was changed outside ppd, and sign it again
+    Trust,
     /// Mark a step as the one being worked on
     Start { step: u32 },
     /// Attach proof to a step (exactly one of --check, --cmd, --file, --commit, --note)
@@ -129,7 +133,7 @@ enum Cmd {
         #[arg(required = true, num_args = 1..)]
         reason: Vec<String>,
     },
-    /// Re-run command proofs (of done steps, or the given ones); a failure reopens the step
+    /// Re-check proofs (of done steps, or the given ones): re-run commands, compare files, look up commits; a failure reopens the step
     Verify { steps: Vec<u32> },
     /// (Person) approve a step yourself and mark it done (step 0: validate every step's proof)
     Approve {
@@ -145,7 +149,7 @@ enum Cmd {
     },
     /// Serve the plan as MCP tools on stdin/stdout
     Mcp,
-    /// Claude Code hook handler: stop, guard or session-start (reads the hook JSON on stdin)
+    /// Claude Code hook handler: stop, guard, touch or session-start (reads the hook JSON on stdin)
     Hook { event: String },
     /// Print instructions for coding agents (paste into AGENTS.md or CLAUDE.md)
     Guide,
@@ -202,6 +206,14 @@ fn run() -> Result<i32> {
         }
         Cmd::Show { step, proof, file } => ops::show(&store, step, proof, file)?,
         Cmd::Define { step, done_when, check } => ops::define(&store, step, &done_when, check.as_deref())?,
+        Cmd::Remove { step } => {
+            person_only("remove")?;
+            ops::remove(&store, step)?
+        }
+        Cmd::Trust => {
+            person_only("trust")?;
+            ops::trust(&store)?
+        }
         Cmd::Validate => {
             person_only("validate")?;
             ops::approve(&store, 0, "")?

@@ -30,6 +30,8 @@ enum Input {
     None,
     /// Typing the note for sending a step back.
     Reopen(String),
+    /// Typing a search in the viewer.
+    Search(String),
 }
 
 /// One selectable row of the proofs list: a proof, or one of its files.
@@ -47,6 +49,33 @@ struct Viewed {
     width: u16,
     lines: Vec<Line<'static>>,
     scroll: usize,
+    query: String,
+}
+
+impl Viewed {
+    /// Scroll to the next (or previous) line containing the query, wrapping around; a message.
+    fn find(&mut self, forward: bool) -> String {
+        if self.query.is_empty() {
+            return "type / to search".into();
+        }
+        let q = self.query.to_lowercase();
+        let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().to_lowercase();
+        let hits: Vec<usize> =
+            self.lines.iter().enumerate().filter(|(_, l)| text(l).contains(&q)).map(|(i, _)| i).collect();
+        let next = if forward {
+            hits.iter().find(|&&i| i > self.scroll).or(hits.first())
+        } else {
+            hits.iter().rev().find(|&&i| i < self.scroll).or(hits.last())
+        };
+        match next {
+            Some(&i) => {
+                self.scroll = i;
+                let n = hits.iter().position(|&h| h == i).unwrap_or(0) + 1;
+                format!("\"{}\": match {n} of {} (n next, N previous)", self.query, hits.len())
+            }
+            None => format!("\"{}\": no match", self.query),
+        }
+    }
 }
 
 struct App {
@@ -242,7 +271,15 @@ impl App {
             self.msg = format!("{title} was too big to keep a copy of");
             return;
         };
-        self.viewed = Some(Viewed { title, rel, info: String::new(), width: 0, lines: Vec::new(), scroll: 0 });
+        self.viewed = Some(Viewed {
+            title,
+            rel,
+            info: String::new(),
+            width: 0,
+            lines: Vec::new(),
+            scroll: 0,
+            query: String::new(),
+        });
         self.screen = Screen::Viewer;
     }
 
@@ -266,6 +303,25 @@ impl App {
     }
 
     fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if let Input::Search(buf) = &mut self.input {
+            match code {
+                KeyCode::Esc => self.input = Input::None,
+                KeyCode::Enter => {
+                    let q = std::mem::take(buf);
+                    self.input = Input::None;
+                    if let Some(v) = self.viewed.as_mut() {
+                        v.query = q;
+                        self.msg = v.find(true);
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) => buf.push(c),
+                _ => {}
+            }
+            return true;
+        }
         if let Input::Reopen(buf) = &mut self.input {
             match code {
                 KeyCode::Esc => self.input = Input::None,
@@ -367,6 +423,9 @@ impl App {
                     KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
                         self.screen = Screen::Plan
                     }
+                    KeyCode::Char('/') => self.input = Input::Search(String::new()),
+                    KeyCode::Char('n') => self.msg = v.find(true),
+                    KeyCode::Char('N') => self.msg = v.find(false),
                     KeyCode::Char('j') | KeyCode::Down => scroll(1),
                     KeyCode::Char('k') | KeyCode::Up => scroll(-1),
                     KeyCode::Char('d') | KeyCode::PageDown | KeyCode::Char(' ') => scroll(page / 2),
@@ -412,10 +471,11 @@ impl App {
             Screen::Plan => {
                 " j/k step  Enter/Tab proofs  a approve  x send back with a note  v re-run  p plans  q quit"
             }
-            Screen::Viewer => " j/k scroll  d/u half page  g/G top/end  o open outside  Esc back",
+            Screen::Viewer => " j/k scroll  d/u half page  g/G top/end  / search  o open outside  Esc back",
         };
         let bar = match &self.input {
             Input::Reopen(buf) => format!(" What is missing? {buf}▏ (Enter send back, Esc cancel)"),
+            Input::Search(buf) => format!(" /{buf}▏ (Enter search, Esc cancel)"),
             Input::None if !self.msg.is_empty() => format!(" {}", self.msg),
             Input::None => help.to_string(),
         };
@@ -482,7 +542,8 @@ impl App {
         }));
         let active = self.base.active_id().as_deref() == Some(&plan.id);
         let title = format!(
-            " {}{} ({}/{} done) ",
+            " {}{}{} ({}/{} done) ",
+            if plan.tampered { "⚠ CHANGED OUTSIDE ppd, check it then run `ppd trust` · " } else { "" },
             if active { "● " } else { "" },
             plan.title,
             plan.count(Status::Done),

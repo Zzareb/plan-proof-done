@@ -26,7 +26,18 @@ fn max_blocks() -> u32 {
 
 pub fn stop(input: &Value) -> Result<Option<Value>> {
     let store = store_for(input)?;
+    let _lock = store.lock()?;
     let Some(mut plan) = store.load()? else { return Ok(None) };
+    if plan.tampered {
+        return Ok(Some(json!({
+            "systemMessage": format!("ppd: plan \"{}\" was changed outside ppd (its signature does not match). Check it with `ppd status`, then run `ppd trust` to accept it.", plan.title)
+        })));
+    }
+    // Only sessions that worked on this plan are kept at it; a plan nobody touched yet binds every session.
+    let session = input["session_id"].as_str().unwrap_or_default();
+    if !plan.sessions.is_empty() && !session.is_empty() && !plan.sessions.iter().any(|s| s == session) {
+        return Ok(None);
+    }
     if plan.waiting_on_person() {
         plan.stop_blocks = 0;
         store.save(&plan)?;
@@ -37,7 +48,17 @@ pub fn stop(input: &Value) -> Result<Option<Value>> {
     let Some(next) = ops::next_action(&plan) else {
         plan.stop_blocks = 0;
         store.save(&plan)?;
-        return Ok(None);
+        let blocked: Vec<String> = plan
+            .steps
+            .iter()
+            .filter_map(|s| s.blocked_reason.as_ref().map(|r| format!("step {} ({}): {r}", s.id, s.title)))
+            .collect();
+        if blocked.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(json!({
+            "systemMessage": format!("ppd: Claude stopped; the steps left are blocked and need you. {}", blocked.join("; "))
+        })));
     };
     let fp = plan.fingerprint();
     if fp != plan.stop_fingerprint {
@@ -69,11 +90,18 @@ fn touches_store(path: &str) -> bool {
     Path::new(path).components().any(|c| c.as_os_str() == crate::plan::DIR)
 }
 
+/// Whether text names the signing key (`~/.config/ppd/key` or `$PPD_KEY_FILE`).
+fn touches_key(text: &str) -> bool {
+    let key = crate::plan::key_path();
+    text.contains("ppd/key") || text.contains("PPD_KEY_FILE") || text.contains(&*key.to_string_lossy())
+}
+
 /// Whether a shell command runs `ppd approve` or `ppd reopen`, which only a person may.
 fn human_only(command: &str) -> bool {
     let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || ";&|()".contains(c)).collect();
     words.windows(2).any(|w| {
-        (w[0] == "ppd" || w[0].ends_with("/ppd")) && matches!(w[1], "approve" | "reopen" | "open" | "validate")
+        (w[0] == "ppd" || w[0].ends_with("/ppd"))
+            && matches!(w[1], "approve" | "reopen" | "open" | "validate" | "trust" | "remove")
     })
 }
 
@@ -81,6 +109,11 @@ pub fn guard(input: &Value) -> Result<Option<Value>> {
     let tool = input["tool_name"].as_str().unwrap_or_default();
     let ti = &input["tool_input"];
     let paths = ["file_path", "notebook_path", "path"].iter().filter_map(|k| ti[*k].as_str()).collect::<Vec<_>>();
+    if paths.iter().any(|p| touches_key(p))
+        || (tool == "Bash" && touches_key(ti["command"].as_str().unwrap_or_default()))
+    {
+        return Ok(Some(deny("The ppd signing key is the person's; it is what makes edits to the plan detectable.")));
+    }
     if matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") && paths.iter().any(|p| touches_store(p)) {
         return Ok(Some(deny(
             "The plan in .ppd/ is changed only through ppd (the MCP tools or the ppd CLI), so every proof is checked.",
@@ -90,7 +123,7 @@ pub fn guard(input: &Value) -> Result<Option<Value>> {
         let cmd = ti["command"].as_str().unwrap_or_default();
         if human_only(cmd) {
             return Ok(Some(deny(
-                "`ppd approve`, `reopen`, `open` and `validate` are for the person. Ask them to review the step.",
+                "`ppd approve`, `reopen`, `open`, `validate`, `trust` and `remove` are for the person. Ask them.",
             )));
         }
         if cmd.contains(".ppd/") || cmd.split_whitespace().any(|w| w.trim_end_matches('/').ends_with(".ppd")) {
@@ -102,9 +135,27 @@ pub fn guard(input: &Value) -> Result<Option<Value>> {
     Ok(None)
 }
 
+/// PostToolUse on ppd's MCP tools and `ppd` shell commands: this session works on the active plan.
+pub fn touch(input: &Value) -> Result<Option<Value>> {
+    let tool = input["tool_name"].as_str().unwrap_or_default();
+    let cmd = input["tool_input"]["command"].as_str().unwrap_or_default();
+    let is_ppd = tool.starts_with("mcp__") && tool.contains("ppd")
+        || tool == "Bash" && cmd.split_whitespace().next().is_some_and(|w| w == "ppd" || w.ends_with("/ppd"));
+    if is_ppd {
+        ops::touch(&store_for(input)?, input["session_id"].as_str().unwrap_or_default())?;
+    }
+    Ok(None)
+}
+
 pub fn session_start(input: &Value) -> Result<Option<Value>> {
     let store = store_for(input)?;
     let Some(plan) = store.load()? else { return Ok(None) };
+    if plan.tampered {
+        return Ok(Some(json!({ "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": format!("The ppd plan \"{}\" was changed outside ppd. Tell the person; only they can accept it (`ppd trust`).", plan.title),
+        }})));
+    }
     let Some(next) = ops::next_action(&plan) else { return Ok(None) };
     Ok(Some(json!({ "hookSpecificOutput": {
         "hookEventName": "SessionStart",
@@ -119,7 +170,8 @@ pub fn run(event: &str, stdin: &str) -> Result<i32> {
         "stop" => stop(&input),
         "guard" | "pre-tool-use" => guard(&input),
         "session-start" => session_start(&input),
-        other => anyhow::bail!("unknown hook {other:?} (stop, guard, session-start)"),
+        "touch" => touch(&input),
+        other => anyhow::bail!("unknown hook {other:?} (stop, guard, session-start, touch)"),
     };
     match out {
         Ok(Some(v)) => println!("{v}"),

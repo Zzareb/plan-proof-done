@@ -236,6 +236,12 @@ pub struct Plan {
     /// The person's note when they sent the proof definitions (step 0) back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_review: Option<String>,
+    /// Claude Code sessions that worked on this plan; the Stop hook only keeps those working.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+    /// The file on disk does not match its signature: something other than ppd changed it.
+    #[serde(skip)]
+    pub tampered: bool,
 }
 
 /// Step 0 of every plan: agreeing on what proves each step. Claude writes it, the person validates it.
@@ -252,6 +258,8 @@ impl Plan {
             stop_blocks: 0,
             stop_fingerprint: String::new(),
             proof_review: None,
+            sessions: Vec::new(),
+            tampered: false,
         }
     }
 
@@ -370,7 +378,12 @@ impl Store {
     pub fn load_id(&self, id: &str) -> Result<Option<Plan>> {
         let path = self.path_of(id);
         match std::fs::read_to_string(&path) {
-            Ok(s) => Ok(Some(serde_json::from_str(&s).with_context(|| format!("reading {}", path.display()))?)),
+            Ok(s) => {
+                let mut plan: Plan = serde_json::from_str(&s).with_context(|| format!("reading {}", path.display()))?;
+                let sig = std::fs::read_to_string(path.with_extension("sig")).unwrap_or_default();
+                plan.tampered = sig.trim() != sign(s.as_bytes())?;
+                Ok(Some(plan))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -386,6 +399,11 @@ impl Store {
 
     pub fn require(&self) -> Result<Plan> {
         match self.load()? {
+            Some(p) if p.tampered => bail!(
+                "plan \"{}\" was changed outside ppd (its signature does not match). Nothing can change until \
+                 the person checks it and runs `ppd trust` in their terminal",
+                p.title
+            ),
             Some(p) => Ok(p),
             None => bail!("no plan yet: create one with `ppd plan` or the plan_create tool"),
         }
@@ -425,7 +443,11 @@ impl Store {
         self.init()?;
         let path = self.path_of(&plan.id);
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_string_pretty(plan)? + "\n")?;
+        let text = serde_json::to_string_pretty(plan)? + "\n";
+        let sig_tmp = path.with_extension(format!("sig.{}.tmp", std::process::id()));
+        std::fs::write(&sig_tmp, sign(text.as_bytes())? + "\n")?;
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&sig_tmp, path.with_extension("sig"))?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -437,6 +459,35 @@ impl Store {
         self.init()?;
         std::fs::write(self.dir().join("active"), format!("{id}\n"))?;
         Ok(())
+    }
+
+    /// Hold `.ppd/lock` while reading, changing and writing a plan, so two writers (the TUI and
+    /// Claude) never lose each other's change. A lock older than 30 seconds is stale and taken over.
+    pub fn lock(&self) -> Result<Lock> {
+        self.init()?;
+        let path = self.dir().join("lock");
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Lock { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let age = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .unwrap_or_default();
+                    if age > std::time::Duration::from_secs(30) {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if start.elapsed() > std::time::Duration::from_secs(10) {
+                        bail!("{} is held by another ppd; if none is running, delete it", path.display());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+        }
     }
 
     /// A new, unused plan id: the time in milliseconds.
@@ -456,4 +507,67 @@ impl Store {
     pub fn resolve(&self, rel: &str) -> PathBuf {
         self.dir().join(rel)
     }
+}
+
+/// Removes the lock file when dropped.
+pub struct Lock {
+    path: PathBuf,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Where the signing key lives: `$PPD_KEY_FILE`, else `~/.config/ppd/key` (outside the project,
+/// so a script in the repository cannot re-sign a plan it edited; the guard hook keeps Claude out).
+pub fn key_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("PPD_KEY_FILE").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    config.join("ppd").join("key")
+}
+
+fn key() -> Result<Vec<u8>> {
+    let path = key_path();
+    if let Ok(k) = std::fs::read(&path) {
+        if k.len() >= 32 {
+            return Ok(k);
+        }
+    }
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut k = vec![0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut k)?;
+    std::fs::create_dir_all(path.parent().context("key dir")?)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        Ok(mut f) => f.write_all(&k)?,
+        // Another ppd created it first: use that one.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            return std::fs::read(&path).with_context(|| format!("reading {}", path.display()));
+        }
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+    Ok(k)
+}
+
+/// HMAC-SHA256 of `msg` with the signing key, as hex.
+pub fn sign(msg: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut k = key()?;
+    if k.len() > 64 {
+        k = Sha256::digest(&k).to_vec();
+    }
+    k.resize(64, 0);
+    let pad = |b: u8| k.iter().map(|x| x ^ b).collect::<Vec<u8>>();
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(msg).finalize();
+    let outer = Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize();
+    Ok(format!("{outer:x}"))
 }

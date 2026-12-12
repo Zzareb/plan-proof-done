@@ -15,6 +15,7 @@ pub fn parse_step(s: &str) -> NewStep {
 }
 
 pub fn create(store: &Store, title: &str, steps: &[NewStep], force: bool) -> Result<String> {
+    let _lock = store.lock()?;
     if title.trim().is_empty() {
         bail!("the plan needs a title");
     }
@@ -71,6 +72,7 @@ pub fn list(store: &Store) -> Result<String> {
 
 /// Make another plan the one the agent works on (the person's call).
 pub fn open(store: &Store, id: &str) -> Result<String> {
+    let _lock = store.lock()?;
     let plans = store.list()?;
     let matches: Vec<&Plan> = plans.iter().filter(|p| p.id.starts_with(id)).collect();
     let plan = match matches.as_slice() {
@@ -83,6 +85,7 @@ pub fn open(store: &Store, id: &str) -> Result<String> {
 }
 
 pub fn add_step(store: &Store, step: &NewStep) -> Result<String> {
+    let _lock = store.lock()?;
     if step.title.trim().is_empty() {
         bail!("the step needs a title");
     }
@@ -94,6 +97,7 @@ pub fn add_step(store: &Store, step: &NewStep) -> Result<String> {
 }
 
 pub fn start(store: &Store, id: u32) -> Result<String> {
+    let _lock = store.lock()?;
     let mut plan = store.require()?;
     let step = plan.step_mut(id)?;
     if step.status == Status::Done {
@@ -119,6 +123,7 @@ pub fn prove(store: &Store, id: u32, offer: &Offer) -> Result<String> {
         }
     };
     let p = proof::collect(store, id, &offer, before.created)?;
+    let _lock = store.lock()?;
     let mut plan = store.require()?;
     let step = plan.step_mut(id)?;
     if step.status == Status::Pending {
@@ -151,6 +156,7 @@ pub fn prove(store: &Store, id: u32, offer: &Offer) -> Result<String> {
 }
 
 pub fn done(store: &Store, id: u32) -> Result<String> {
+    let _lock = store.lock()?;
     let mut plan = store.require()?;
     let step = plan.step_mut(id)?;
     if step.status == Status::Done {
@@ -179,6 +185,7 @@ pub fn done(store: &Store, id: u32) -> Result<String> {
 }
 
 pub fn block(store: &Store, id: u32, reason: &str) -> Result<String> {
+    let _lock = store.lock()?;
     if reason.trim().is_empty() {
         bail!("say why the step is blocked");
     }
@@ -195,6 +202,7 @@ pub fn block(store: &Store, id: u32, reason: &str) -> Result<String> {
 
 /// Claude (re)writes what proves a step. The person has to validate it again (step 0).
 pub fn define(store: &Store, id: u32, done_when: &str, check: Option<&str>) -> Result<String> {
+    let _lock = store.lock()?;
     if done_when.trim().is_empty() {
         bail!("say what proves the step is done");
     }
@@ -233,6 +241,7 @@ fn validate_all(store: &Store) -> Result<String> {
 /// A person vouches for the step (human-only: the plugin's guard hook keeps the agent from running it).
 /// Step 0 validates every step's definition of done.
 pub fn approve(store: &Store, id: u32, text: &str) -> Result<String> {
+    let _lock = store.lock()?;
     if id == 0 {
         return validate_all(store);
     }
@@ -250,6 +259,7 @@ pub fn approve(store: &Store, id: u32, text: &str) -> Result<String> {
 
 /// A person sends the step back with a note (human-only).
 pub fn reopen(store: &Store, id: u32, note: &str) -> Result<String> {
+    let _lock = store.lock()?;
     if note.trim().is_empty() {
         bail!("say what is missing, so the agent can fix it");
     }
@@ -271,46 +281,86 @@ pub fn reopen(store: &Store, id: u32, note: &str) -> Result<String> {
     Ok(format!("Step {id} reopened."))
 }
 
-/// Run every command proof of the given steps (all done steps by default) again; a failure reopens the step.
+/// Check the proofs of the given steps (all done steps by default) again: commands are re-run,
+/// files are hashed and commits looked up. A command that now fails, or a file or commit that is
+/// gone, reopens the step; a file that changed since it was proven is reported.
 pub fn verify(store: &Store, ids: &[u32]) -> Result<String> {
     let plan = store.require()?;
-    let targets: Vec<(u32, Vec<String>)> = plan
+    let targets: Vec<&crate::plan::Step> = plan
         .steps
         .iter()
         .filter(|s| if ids.is_empty() { s.status == Status::Done } else { ids.contains(&s.id) })
-        .map(|s| {
-            let mut cmds: Vec<String> = Vec::new();
-            for p in &s.proofs {
-                if let Evidence::Command { command, .. } = &p.evidence {
-                    if !cmds.contains(command) {
-                        cmds.push(command.clone());
-                    }
-                }
-            }
-            (s.id, cmds)
-        })
         .collect();
     let mut lines = Vec::new();
-    for (id, cmds) in targets {
-        if cmds.is_empty() {
-            lines.push(format!("step {id}: no command proofs to re-run"));
-            continue;
+    for s in targets {
+        let id = s.id;
+        let mut cmds: Vec<String> = Vec::new();
+        let mut broken: Vec<String> = Vec::new();
+        let mut checked = 0;
+        for p in s.proofs.iter().filter(|p| p.ok) {
+            match &p.evidence {
+                Evidence::Command { command, .. } if !cmds.contains(command) => cmds.push(command.clone()),
+                Evidence::File { file } => {
+                    checked += 1;
+                    match std::fs::read(store.root.join(&file.path)) {
+                        Err(_) => broken.push(format!("{} is gone", file.path)),
+                        Ok(b) => {
+                            use sha2::{Digest, Sha256};
+                            if format!("{:x}", Sha256::digest(&b)) == file.sha256 {
+                                lines.push(format!("step {id}: ✓ {} unchanged", file.path));
+                            } else {
+                                lines.push(format!("step {id}: ~ {} changed since it was proven", file.path));
+                            }
+                        }
+                    }
+                }
+                Evidence::Commit { sha, .. } => {
+                    checked += 1;
+                    let exists = std::process::Command::new("git")
+                        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+                        .current_dir(&store.root)
+                        .status()
+                        .is_ok_and(|st| st.success());
+                    if exists {
+                        lines.push(format!("step {id}: ✓ commit {} exists", &sha[..sha.len().min(10)]));
+                    } else {
+                        broken.push(format!("commit {} is gone", &sha[..sha.len().min(10)]));
+                    }
+                }
+                _ => {}
+            }
         }
+        for b in &broken {
+            lines.push(format!("step {id}: ✗ {b}"));
+        }
+        let mut failed = !broken.is_empty();
+        let mut new_proofs = Vec::new();
         for c in cmds {
+            checked += 1;
             let offer = Offer::Command { command: c, timeout: proof::DEFAULT_TIMEOUT, outputs: Vec::new() };
             let p = proof::collect(store, id, &offer, plan.created)?;
-            let ok = p.ok;
-            lines.push(format!("step {id}: {} {}", if ok { "✓" } else { "✗" }, p.evidence.summary()));
-            let mut plan = store.require()?;
-            let step = plan.step_mut(id)?;
-            step.proofs.push(p);
-            if !ok && step.status == Status::Done {
-                step.status = Status::Active;
-                step.review = Some("a proof command fails on re-verification".into());
-                lines.push(format!("step {id}: reopened"));
-            }
-            store.save(&plan)?;
+            lines.push(format!("step {id}: {} {}", if p.ok { "✓" } else { "✗" }, p.evidence.summary()));
+            failed |= !p.ok;
+            new_proofs.push(p);
         }
+        if checked == 0 {
+            lines.push(format!("step {id}: nothing to re-check"));
+        }
+        let _lock = store.lock()?;
+        let mut plan = store.require()?;
+        let step = plan.step_mut(id)?;
+        step.proofs.extend(new_proofs);
+        if failed && step.status == Status::Done {
+            step.status = Status::Active;
+            step.review = Some(if broken.is_empty() {
+                "a proof command fails on re-verification".into()
+            } else {
+                format!("re-verification: {}", broken.join(", "))
+            });
+            step.reopened_at = Some(now());
+            lines.push(format!("step {id}: reopened"));
+        }
+        store.save(&plan)?;
     }
     if lines.is_empty() {
         lines.push("nothing to verify".into());
@@ -470,4 +520,45 @@ pub fn show(store: &Store, step: u32, proof: Option<usize>, file: usize) -> Resu
             store.resolve(rel).display()
         ),
     })
+}
+
+/// The person accepts the plan as it is on disk after it was changed outside ppd, and signs it again.
+pub fn trust(store: &Store) -> Result<String> {
+    let _lock = store.lock()?;
+    let Some(plan) = store.load()? else { bail!("no plan to trust") };
+    if !plan.tampered {
+        return Ok(format!("Plan \"{}\" is intact; nothing to do.", plan.title));
+    }
+    store.save(&plan)?;
+    Ok(format!("Plan \"{}\" signed again as it is now.", plan.title))
+}
+
+/// The person removes a step from the plan (its number is not reused).
+pub fn remove(store: &Store, id: u32) -> Result<String> {
+    let _lock = store.lock()?;
+    let mut plan = store.require()?;
+    let title = plan.step(id)?.title.clone();
+    plan.steps.retain(|s| s.id != id);
+    if plan.steps.is_empty() {
+        bail!("a plan needs at least one step");
+    }
+    store.save(&plan)?;
+    Ok(format!("Removed step {id} \"{title}\"."))
+}
+
+/// Remember that a Claude Code session works on the active plan (PostToolUse hook).
+pub fn touch(store: &Store, session: &str) -> Result<()> {
+    if session.is_empty() {
+        return Ok(());
+    }
+    let _lock = store.lock()?;
+    let Some(mut plan) = store.load()? else { return Ok(()) };
+    if plan.tampered || plan.sessions.iter().any(|s| s == session) {
+        return Ok(());
+    }
+    plan.sessions.push(session.to_string());
+    if plan.sessions.len() > 20 {
+        plan.sessions.remove(0);
+    }
+    store.save(&plan)
 }

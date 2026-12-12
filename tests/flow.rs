@@ -119,7 +119,7 @@ fn old_files_and_commits_are_not_proof() {
     git(&["add", "old.txt"]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "old"]);
     assert!(Command::new("touch")
-        .args(["-d", "2000-01-01", "old.txt"])
+        .args(["-t", "200001010000", "old.txt"])
         .current_dir(d.path())
         .status()
         .unwrap()

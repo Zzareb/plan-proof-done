@@ -1,0 +1,14 @@
+{
+  "name": "plan-proof-done",
+  "description": "ppd: plans where Claude must prove every step is done before it can stop.",
+  "owner": {
+    "name": "Zzareb"
+  },
+  "plugins": [
+    {
+      "name": "ppd",
+      "source": "./plugin",
+      "description": "Claude plans the work as steps, proves each one with a command, file or commit that ppd checks itself, and is kept working until every step is done or blocked."
+    }
+  ]
+}

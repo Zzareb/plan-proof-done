@@ -1,0 +1,8 @@
+{
+  "name": "ppd",
+  "version": "0.1.0",
+  "description": "Plans with proof of done: Claude writes the steps, proves each one with evidence ppd checks itself, and cannot stop while steps are open.",
+  "license": "MIT",
+  "repository": "https://github.com/Zzareb/plan-proof-done",
+  "keywords": ["planning", "verification", "proof", "tui", "mcp"]
+}

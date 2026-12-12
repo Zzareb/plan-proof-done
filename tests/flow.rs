@@ -80,9 +80,82 @@ fn reopen_needs_new_proof() {
     std::fs::write(d.path().join("out.txt"), "hi").unwrap();
     ok(&d, &["prove", "1", "--file", "out.txt"]);
     ok(&d, &["done", "1"]);
+    assert!(err(&d, &["reopen", "1", "agent tries"]).contains("needs a terminal"), "no TTY: not the person");
+    assert!(err(&d, &["approve", "2"]).contains("needs a terminal"));
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    ok(&d, &["reopen", "1", "it should say hello"]);
+    let store = plan_proof_done::plan::Store::at(d.path());
+    plan_proof_done::ops::reopen(&store, 1, "it should say hello").unwrap();
     assert!(err(&d, &["done", "1"]).contains("reopened"));
+}
+
+#[test]
+fn a_step_with_a_check_needs_that_exact_command() {
+    let d = TempDir::new().unwrap();
+    ok(&d, &["plan", "T", "Make out.txt :: the check passes :: test -f out.txt"]);
+    ok(&d, &["prove", "1", "--cmd", "true"]);
+    assert!(err(&d, &["done", "1"]).contains("--check"), "an easier command does not count");
+    let out = ok(&d, &["prove", "1", "--check"]);
+    assert!(out.contains("FAILING"), "{out}");
+    std::fs::write(d.path().join("out.txt"), "hi").unwrap();
+    ok(&d, &["prove", "1", "--check"]);
+    ok(&d, &["done", "1"]);
+}
+
+#[test]
+fn old_files_and_commits_are_not_proof() {
+    let d = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00")
+            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(d.path().join("old.txt"), "x").unwrap();
+    git(&["add", "old.txt"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "old"]);
+    assert!(Command::new("touch")
+        .args(["-d", "2000-01-01", "old.txt"])
+        .current_dir(d.path())
+        .status()
+        .unwrap()
+        .success());
+    plan(&d);
+    assert!(err(&d, &["prove", "1", "--file", "old.txt"]).contains("has not changed since the plan started"));
+    assert!(err(&d, &["prove", "1", "--commit", "HEAD"]).contains("committed before the plan started"));
+}
+
+#[test]
+fn ppd_writes_a_gitignore_so_proof_output_stays_out_of_git() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    assert!(std::fs::read_to_string(d.path().join(".ppd/.gitignore")).unwrap().contains('*'));
+}
+
+#[test]
+fn notes_are_not_progress_for_the_stop_hook() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    ok(&d, &["start", "1"]);
+    for i in 0..3 {
+        assert_eq!(hook(&d, "stop", json!({})).unwrap()["decision"], "block");
+        ok(&d, &["prove", "1", "--note", &format!("still working {i}")]);
+    }
+    assert!(hook(&d, "stop", json!({})).unwrap().get("decision").is_none(), "notes did not reset the count");
+}
+
+#[test]
+fn a_timed_out_command_is_killed_with_its_children() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    let t = std::time::Instant::now();
+    let out = ok(&d, &["prove", "1", "--cmd", "sleep 30 | cat", "--timeout", "1"]);
+    assert!(out.contains("killed after 1s"), "{out}");
+    assert!(t.elapsed().as_secs() < 10, "took {:?}", t.elapsed());
 }
 
 #[test]
@@ -90,7 +163,42 @@ fn replacing_an_unfinished_plan_needs_force() {
     let d = TempDir::new().unwrap();
     plan(&d);
     assert!(err(&d, &["plan", "Other", "x"]).contains("unfinished"));
-    assert!(ok(&d, &["plan", "Other", "x", "--force"]).contains("archived"));
+    assert!(
+        err(&d, &["plan", "Other", "x", "--force"]).contains("needs a terminal"),
+        "only the person sets a plan aside"
+    );
+}
+
+#[test]
+fn plans_are_listed_and_kept() {
+    let d = TempDir::new().unwrap();
+    ok(&d, &["plan", "First", "a :: a.txt exists"]);
+    std::fs::write(d.path().join("a.txt"), "x").unwrap();
+    ok(&d, &["prove", "1", "--file", "a.txt"]);
+    ok(&d, &["done", "1"]);
+    ok(&d, &["plan", "Second", "b"]);
+    let list = ok(&d, &["plans"]);
+    assert!(list.contains("● ") && list.contains("Second") && list.contains("First"), "{list}");
+    assert!(list.lines().next().unwrap().contains("Second"), "newest first, active marked: {list}");
+    assert!(err(&d, &["open", "1"]).contains("needs a terminal"), "switching plans is the person's call");
+}
+
+#[test]
+fn command_output_files_are_kept_for_review() {
+    let d = TempDir::new().unwrap();
+    plan(&d);
+    let out =
+        ok(&d, &["prove", "1", "--cmd", "printf 'a,b\\n1,2\\n' > report.csv; echo made it", "--output", "report.csv"]);
+    assert!(out.contains("Passing"), "{out}");
+    let missing = ok(&d, &["prove", "1", "--cmd", "true", "--output", "nope.json"]);
+    assert!(missing.contains("FAILING"), "a declared output that was not written fails the proof: {missing}");
+    let show = ok(&d, &["show", "1"]);
+    assert!(show.contains("file 2: report.csv"), "{show}");
+    assert_eq!(ok(&d, &["show", "1", "1"]).trim(), "made it");
+    assert_eq!(ok(&d, &["show", "1", "1", "--file", "2"]).trim(), "a,b\n1,2");
+    // the snapshot survives the file changing
+    std::fs::write(d.path().join("report.csv"), "changed").unwrap();
+    assert_eq!(ok(&d, &["show", "1", "1", "--file", "2"]).trim(), "a,b\n1,2");
 }
 
 #[test]

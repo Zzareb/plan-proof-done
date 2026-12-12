@@ -65,7 +65,7 @@ fn touches_store(path: &str) -> bool {
 /// Whether a shell command runs `ppd approve` or `ppd reopen`, which only a person may.
 fn human_only(command: &str) -> bool {
     let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || ";&|()".contains(c)).collect();
-    words.windows(2).any(|w| (w[0] == "ppd" || w[0].ends_with("/ppd")) && matches!(w[1], "approve" | "reopen"))
+    words.windows(2).any(|w| (w[0] == "ppd" || w[0].ends_with("/ppd")) && matches!(w[1], "approve" | "reopen" | "open"))
 }
 
 pub fn guard(input: &Value) -> Result<Option<Value>> {
@@ -80,7 +80,9 @@ pub fn guard(input: &Value) -> Result<Option<Value>> {
     if tool == "Bash" {
         let cmd = ti["command"].as_str().unwrap_or_default();
         if human_only(cmd) {
-            return Ok(Some(deny("`ppd approve` and `ppd reopen` are for the person. Ask them to review the step.")));
+            return Ok(Some(deny(
+                "`ppd approve`, `ppd reopen` and `ppd open` are for the person. Ask them to review the step.",
+            )));
         }
         if cmd.contains(".ppd/") || cmd.split_whitespace().any(|w| w.trim_end_matches('/').ends_with(".ppd")) {
             return Ok(Some(deny(

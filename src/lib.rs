@@ -6,3 +6,4 @@ pub mod ops;
 pub mod plan;
 pub mod proof;
 pub mod tui;
+pub mod viewer;

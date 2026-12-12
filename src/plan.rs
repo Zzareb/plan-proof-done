@@ -39,10 +39,22 @@ impl Status {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Evidence {
-    /// ppd ran the command; it passes when it exits 0.
-    Command { command: String, exit_code: Option<i32>, output: String, secs: f64 },
-    /// The file exists; its hash is recorded so later changes show.
-    File { path: String, sha256: String, bytes: u64 },
+    /// ppd ran the command; it passes when it exits 0 (and every declared output file was written).
+    Command {
+        command: String,
+        exit_code: Option<i32>,
+        /// The last lines of output.
+        output: String,
+        secs: f64,
+        /// The full output, saved under `.ppd/`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log: Option<String>,
+        /// Files the command was declared to produce (reports, CSV, JSON, screenshots...), snapshotted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outputs: Vec<Artifact>,
+    },
+    /// The file exists and changed since the plan started; a copy is kept so it can be reviewed later.
+    File { file: Artifact },
     /// The commit exists in this repository.
     Commit { rev: String, sha: String, subject: String },
     /// Free text from the agent. Recorded, but never enough on its own.
@@ -68,9 +80,49 @@ impl Evidence {
                 let code = exit_code.map_or("killed".to_string(), |c| format!("exit {c}"));
                 format!("`{command}` → {code} in {secs:.1}s")
             }
-            Evidence::File { path, sha256, bytes } => format!("{path} ({bytes} bytes, sha256 {})", &sha256[..12]),
+            Evidence::File { file } => file.summary(),
             Evidence::Commit { sha, subject, .. } => format!("{} {subject}", &sha[..sha.len().min(10)]),
             Evidence::Note { text } | Evidence::Human { text } => text.clone(),
+        }
+    }
+}
+
+/// A file kept as evidence: its hash, and a snapshot under `.ppd/artifacts/`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Artifact {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    /// Path of the snapshot, relative to `.ppd/`; none when the file was too big to copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+}
+
+impl Artifact {
+    pub fn summary(&self) -> String {
+        format!("{} ({}, sha256 {})", self.path, human_bytes(self.bytes), &self.sha256[..12])
+    }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+impl Proof {
+    /// Everything that can be opened for this proof: (title, file under `.ppd/`).
+    pub fn viewables(&self) -> Vec<(String, Option<String>)> {
+        match &self.evidence {
+            Evidence::Command { command, log, outputs, .. } => {
+                let mut v = vec![(format!("output of `{command}`"), log.clone())];
+                v.extend(outputs.iter().map(|a| (a.path.clone(), a.snapshot.clone())));
+                v
+            }
+            Evidence::File { file } => vec![(file.path.clone(), file.snapshot.clone())],
+            _ => Vec::new(),
         }
     }
 }
@@ -83,6 +135,15 @@ pub struct Proof {
     pub evidence: Evidence,
 }
 
+/// A step as the agent (or person) writes it when planning.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewStep {
+    pub title: String,
+    pub done_when: String,
+    /// The command that proves the step: when set, only a passing run of exactly this command counts.
+    pub check: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Step {
     pub id: u32,
@@ -90,6 +151,9 @@ pub struct Step {
     /// What counts as proof that this step is done, written when the plan is made.
     #[serde(default)]
     pub done_when: String,
+    /// When set, the step is done only once ppd has run exactly this command and it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     pub status: Status,
     #[serde(default)]
     pub proofs: Vec<Proof>,
@@ -106,11 +170,12 @@ pub struct Step {
 }
 
 impl Step {
-    pub fn new(id: u32, title: &str, done_when: &str) -> Step {
+    pub fn new(id: u32, s: &NewStep) -> Step {
         Step {
             id,
-            title: title.trim().to_string(),
-            done_when: done_when.trim().to_string(),
+            title: s.title.trim().to_string(),
+            done_when: s.done_when.trim().to_string(),
+            check: s.check.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string),
             status: Status::Pending,
             proofs: Vec::new(),
             blocked_reason: None,
@@ -127,6 +192,20 @@ impl Step {
             return Err(format!("the latest command proof failed ({}); fix it and prove again", p.evidence.summary()));
         }
         let reopened_at = self.reopened_at.unwrap_or(0);
+        if let Some(check) = &self.check {
+            let last = self
+                .proofs
+                .iter()
+                .rev()
+                .find(|p| matches!(&p.evidence, Evidence::Command { command, .. } if command == check));
+            return match last {
+                Some(p) if p.ok && p.at >= reopened_at => Ok(()),
+                Some(p) if !p.ok => {
+                    Err(format!("the step's check `{check}` failed on its latest run; fix it and prove again"))
+                }
+                _ => Err(format!("run the step's check: `ppd prove {} --check` (runs `{check}`)", self.id)),
+            };
+        }
         let counts = |p: &&Proof| p.ok && !matches!(p.evidence, Evidence::Note { .. }) && p.at >= reopened_at;
         if self.proofs.iter().any(|p| counts(&p)) {
             Ok(())
@@ -152,13 +231,13 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn new(title: &str, steps: &[(String, String)]) -> Plan {
+    pub fn new(id: String, title: &str, steps: &[NewStep]) -> Plan {
         let created = now();
         Plan {
-            id: created.to_string(),
+            id,
             title: title.trim().to_string(),
             created,
-            steps: steps.iter().enumerate().map(|(i, (t, d))| Step::new(i as u32 + 1, t, d)).collect(),
+            steps: steps.iter().enumerate().map(|(i, s)| Step::new(i as u32 + 1, s)).collect(),
             stop_blocks: 0,
             stop_fingerprint: String::new(),
         }
@@ -190,44 +269,78 @@ impl Plan {
 
     /// Changes whenever a step changes status or gets a proof: progress, for the Stop hook.
     pub fn fingerprint(&self) -> String {
-        self.steps.iter().map(|s| format!("{}{:?}{}", s.id, s.status, s.proofs.len())).collect::<Vec<_>>().join(",")
+        let evidence = |s: &Step| s.proofs.iter().filter(|p| !matches!(p.evidence, Evidence::Note { .. })).count();
+        self.steps.iter().map(|s| format!("{}{:?}{}", s.id, s.status, evidence(s))).collect::<Vec<_>>().join(",")
     }
 }
 
-/// Where the plan lives: `.ppd/` at the project root.
+/// Where plans live: `.ppd/plans/<id>.json` at the project root, with `.ppd/active` naming the
+/// plan the agent works on.
+#[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
+    /// Look at this plan instead of the active one (the TUI browsing an older plan).
+    pub plan_id: Option<String>,
 }
 
 impl Store {
+    pub fn at(root: impl Into<PathBuf>) -> Store {
+        Store { root: root.into(), plan_id: None }
+    }
+
     /// `$PPD_ROOT`, else the nearest directory up from `start` with `.ppd/` or `.git`, else `start`.
     pub fn find_from(start: &Path) -> Store {
         if let Some(r) = std::env::var_os("PPD_ROOT").filter(|r| !r.is_empty()) {
-            return Store { root: PathBuf::from(r) };
+            return Store::at(r);
         }
-        let root =
-            start.ancestors().find(|d| d.join(DIR).is_dir() || d.join(".git").exists()).unwrap_or(start).to_path_buf();
-        Store { root }
+        let root = start.ancestors().find(|d| d.join(DIR).is_dir() || d.join(".git").exists()).unwrap_or(start);
+        Store::at(root)
     }
 
     pub fn find() -> Result<Store> {
         Ok(Store::find_from(&std::env::current_dir()?))
     }
 
+    pub fn for_plan(&self, id: &str) -> Store {
+        Store { root: self.root.clone(), plan_id: Some(id.to_string()) }
+    }
+
     pub fn dir(&self) -> PathBuf {
         self.root.join(DIR)
     }
 
-    pub fn plan_path(&self) -> PathBuf {
-        self.dir().join("plan.json")
+    fn plans_dir(&self) -> PathBuf {
+        self.dir().join("plans")
     }
 
-    pub fn load(&self) -> Result<Option<Plan>> {
-        let path = self.plan_path();
+    fn path_of(&self, id: &str) -> PathBuf {
+        self.plans_dir().join(format!("{id}.json"))
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        let id = std::fs::read_to_string(self.dir().join("active")).ok()?.trim().to_string();
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// The file of the plan this store looks at (for the TUI to watch).
+    pub fn plan_path(&self) -> Option<PathBuf> {
+        self.plan_id.clone().or_else(|| self.active_id()).map(|id| self.path_of(&id))
+    }
+
+    pub fn load_id(&self, id: &str) -> Result<Option<Plan>> {
+        let path = self.path_of(id);
         match std::fs::read_to_string(&path) {
             Ok(s) => Ok(Some(serde_json::from_str(&s).with_context(|| format!("reading {}", path.display()))?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The plan this store looks at: the active one unless `plan_id` is set.
+    pub fn load(&self) -> Result<Option<Plan>> {
+        match self.plan_id.clone().or_else(|| self.active_id()) {
+            Some(id) => self.load_id(&id),
+            None => Ok(None),
         }
     }
 
@@ -238,21 +351,69 @@ impl Store {
         }
     }
 
-    /// Write atomically, so the TUI never reads half a file.
-    pub fn save(&self, plan: &Plan) -> Result<()> {
-        std::fs::create_dir_all(self.dir())?;
-        let tmp = self.dir().join(format!("plan.json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_string_pretty(plan)? + "\n")?;
-        std::fs::rename(&tmp, self.plan_path())?;
+    /// Every plan, newest first.
+    pub fn list(&self) -> Result<Vec<Plan>> {
+        let mut plans = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.plans_dir()) else { return Ok(plans) };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(id) = name.strip_suffix(".json") {
+                if let Some(p) = self.load_id(id)? {
+                    plans.push(p);
+                }
+            }
+        }
+        plans.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
+        Ok(plans)
+    }
+
+    fn init(&self) -> Result<()> {
+        std::fs::create_dir_all(self.plans_dir())?;
+        let ignore = self.dir().join(".gitignore");
+        if !ignore.exists() {
+            // Proof output can hold secrets: keep .ppd/ out of git unless the person removes this file.
+            std::fs::write(
+                &ignore,
+                "# Written by ppd: proof output can contain secrets. Delete this file to commit plans.\n*\n",
+            )?;
+        }
         Ok(())
     }
 
-    /// Move the current plan to `.ppd/archive/<id>.json`.
-    pub fn archive(&self, plan: &Plan) -> Result<PathBuf> {
-        let dir = self.dir().join("archive");
-        std::fs::create_dir_all(&dir)?;
-        let to = dir.join(format!("{}.json", plan.id));
-        std::fs::write(&to, serde_json::to_string_pretty(plan)? + "\n")?;
-        Ok(to)
+    /// Write atomically, so the TUI never reads half a file.
+    pub fn save(&self, plan: &Plan) -> Result<()> {
+        self.init()?;
+        let path = self.path_of(&plan.id);
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(plan)? + "\n")?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn set_active(&self, id: &str) -> Result<()> {
+        if !self.path_of(id).exists() {
+            bail!("no plan {id} (see `ppd plans`)");
+        }
+        self.init()?;
+        std::fs::write(self.dir().join("active"), format!("{id}\n"))?;
+        Ok(())
+    }
+
+    /// A new, unused plan id: the time in milliseconds.
+    pub fn new_id(&self) -> String {
+        let mut ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        while self.path_of(&ms.to_string()).exists() {
+            ms += 1;
+        }
+        ms.to_string()
+    }
+
+    /// Where artifacts are kept, and a path for one, relative to `.ppd/`.
+    pub fn artifact_rel(&self, name: &str) -> String {
+        format!("artifacts/{name}")
+    }
+
+    pub fn resolve(&self, rel: &str) -> PathBuf {
+        self.dir().join(rel)
     }
 }

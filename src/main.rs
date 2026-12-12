@@ -3,29 +3,37 @@ use clap::{Args, Parser, Subcommand};
 use plan_proof_done::plan::Store;
 use plan_proof_done::proof::{Offer, DEFAULT_TIMEOUT};
 use plan_proof_done::{hook, mcp, ops, tui};
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 
 const LONG_ABOUT: &str = "\
 ppd: plans for coding agents where every step needs proof of done.
 
 The agent writes the plan as steps, each with what proves it is done. It cannot
-mark a step done until ppd itself has seen the proof: a command ppd ran that
-exited 0, a file that exists, or a commit. A note alone never counts. With the
-Claude Code plugin, Claude is kept working while steps are open, and cannot
-edit the plan by hand.
+mark a step done until ppd itself has checked the proof: a command ppd ran that
+exited 0 (and wrote the files it promised), a file that changed since the plan
+started, or a new commit. A note alone never counts. ppd keeps a copy of every
+proof file and the full output of every command, so you can review them later.
+With the Claude Code plugin, Claude is kept working while steps are open, and
+cannot edit the plan by hand.
 
-Run `ppd` with no command to watch the plan: approve steps (a), or send one
-back with a note (x) and Claude picks it up.";
+Run `ppd` with no command for the terminal UI: browse plans and steps, open any
+proof (logs, scripts, JSON, YAML, CSV, images...), approve a step (a), or send
+it back with a note (x) and Claude picks it up.";
 
 const AFTER_LONG_HELP: &str = "\
 EXAMPLES
   ppd                                         watch the plan (TUI)
-  ppd plan \"Add CSV export\" \"Write exporter :: cargo test export passes\" \"Document it :: docs/export.md exists\"
+  ppd plan \"Add CSV export\" \"Write exporter :: export tests pass :: cargo test export\" \"Document it :: docs/export.md exists\"
   ppd start 1
-  ppd prove 1 --cmd \"cargo test export\"
+  ppd prove 1 --check                         run the step's check (cargo test export)
+  ppd prove 1 --cmd \"cargo test\"
   ppd prove 2 --file docs/export.md
+  ppd prove 3 --cmd \"python3 bench.py\" --output bench.csv --output chart.png
   ppd done 1
   ppd status
+  ppd plans                                   every plan, the active one marked
+  ppd show 3                                  a step's proofs and their files
+  ppd show 3 1 --file 2                       print one proof file
   ppd verify                                  re-run the command proofs of done steps
   ppd mcp                                     serve the plan as MCP tools
   claude mcp add ppd -- ppd mcp               use it from Claude Code without the plugin";
@@ -41,6 +49,9 @@ struct Cli {
 struct ProofArgs {
     /// Step number
     step: u32,
+    /// Run the step's own check command (set when the plan was made)
+    #[arg(long, group = "kind")]
+    check: bool,
     /// Command ppd runs in the project root; the proof passes when it exits 0
     #[arg(long, group = "kind")]
     cmd: Option<String>,
@@ -53,6 +64,10 @@ struct ProofArgs {
     /// A note: recorded, never enough on its own
     #[arg(long, group = "kind")]
     note: Option<String>,
+    /// With --cmd or --check: a file the command writes (report, CSV, JSON, screenshot...); repeatable.
+    /// It must be written by this run, and ppd keeps a copy for review.
+    #[arg(long, value_name = "PATH")]
+    output: Vec<String>,
     /// Seconds before the command is killed
     #[arg(long, default_value_t = DEFAULT_TIMEOUT)]
     timeout: u64,
@@ -60,16 +75,29 @@ struct ProofArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start a plan: a title and steps written as "step" or "step :: what proves it is done"
+    /// Start a plan: a title and steps written as "step", "step :: done when" or "step :: done when :: check command"
     Plan {
         title: String,
         #[arg(required = true)]
         steps: Vec<String>,
-        /// Replace a plan that still has unfinished steps (it is archived)
+        /// (Person) set aside the active plan even though it has unfinished steps
         #[arg(long)]
         force: bool,
     },
-    /// Append a step: "step" or "step :: what proves it is done"
+    /// List every plan, newest first (● marks the active one)
+    Plans,
+    /// (Person) make another plan the active one; a unique prefix of its id works
+    Open { id: String },
+    /// Print a step with its proofs, or one proof's full content (output log, file)
+    Show {
+        step: u32,
+        /// Proof number, from `ppd show <step>`
+        proof: Option<usize>,
+        /// Which file of the proof, when it has several (1 is the command's output)
+        #[arg(long, default_value_t = 1)]
+        file: usize,
+    },
+    /// Append a step: "step", "step :: done when" or "step :: done when :: check command"
     Add { step: String },
     /// The plan, every step, its status and proofs
     Status {
@@ -79,7 +107,7 @@ enum Cmd {
     },
     /// Mark a step as the one being worked on
     Start { step: u32 },
-    /// Attach proof to a step (exactly one of --cmd, --file, --commit, --note)
+    /// Attach proof to a step (exactly one of --check, --cmd, --file, --commit, --note)
     Prove(ProofArgs),
     /// Mark a step done; refused without passing proof
     Done { step: u32 },
@@ -122,6 +150,14 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Approving and reopening are the person's: an agent's shell has no terminal.
+fn person_only(cmd: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("`ppd {cmd}` is for the person and needs a terminal (or use the TUI: run `ppd`)");
+    }
+    Ok(())
+}
+
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     let store = Store::find()?;
@@ -131,13 +167,13 @@ fn run() -> Result<i32> {
     };
     let out = match cmd {
         Cmd::Plan { title, steps, force } => {
+            if force {
+                person_only("plan --force")?;
+            }
             let steps: Vec<_> = steps.iter().map(|s| ops::parse_step(s)).collect();
             ops::create(&store, &title, &steps, force)?
         }
-        Cmd::Add { step } => {
-            let (t, d) = ops::parse_step(&step);
-            ops::add_step(&store, &t, &d)?
-        }
+        Cmd::Add { step } => ops::add_step(&store, &ops::parse_step(&step))?,
         Cmd::Status { json } => {
             let plan = store.require()?;
             if json {
@@ -147,22 +183,35 @@ fn run() -> Result<i32> {
                 format!("{}\n\n{next}", ops::render(&plan))
             }
         }
+        Cmd::Plans => ops::list(&store)?,
+        Cmd::Open { id } => {
+            person_only("open")?;
+            ops::open(&store, &id)?
+        }
+        Cmd::Show { step, proof, file } => ops::show(&store, step, proof, file)?,
         Cmd::Start { step } => ops::start(&store, step)?,
         Cmd::Prove(a) => {
             let offer = match (a.cmd, a.file, a.commit, a.note) {
-                (Some(c), ..) => Offer::Command { command: c, timeout: a.timeout },
+                _ if a.check => Offer::Check { outputs: a.output },
+                (Some(c), ..) => Offer::Command { command: c, timeout: a.timeout, outputs: a.output },
                 (_, Some(f), ..) => Offer::File(f),
                 (_, _, Some(c), _) => Offer::Commit(c),
                 (.., Some(n)) => Offer::Note(n),
-                _ => bail!("give one of --cmd, --file, --commit or --note"),
+                _ => bail!("give one of --check, --cmd, --file, --commit or --note"),
             };
             ops::prove(&store, a.step, &offer)?
         }
         Cmd::Done { step } => ops::done(&store, step)?,
         Cmd::Block { step, reason } => ops::block(&store, step, &reason.join(" "))?,
         Cmd::Verify { steps } => ops::verify(&store, &steps)?,
-        Cmd::Approve { step, note } => ops::approve(&store, step, &note.join(" "))?,
-        Cmd::Reopen { step, note } => ops::reopen(&store, step, &note.join(" "))?,
+        Cmd::Approve { step, note } => {
+            person_only("approve")?;
+            ops::approve(&store, step, &note.join(" "))?
+        }
+        Cmd::Reopen { step, note } => {
+            person_only("reopen")?;
+            ops::reopen(&store, step, &note.join(" "))?
+        }
         Cmd::Mcp => {
             mcp::serve()?;
             return Ok(0);

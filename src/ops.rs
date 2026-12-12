@@ -1,48 +1,94 @@
 //! Every change to the plan goes through here: the CLI, the MCP server and the TUI share the rules.
 
-use crate::plan::{now, Evidence, Plan, Proof, Status, Store};
+use crate::plan::{now, Evidence, NewStep, Plan, Proof, Status, Store};
 use crate::proof::{self, Offer};
 use anyhow::{bail, Result};
 
-/// Parse `title` or `title :: done when` into its two parts.
-pub fn parse_step(s: &str) -> (String, String) {
-    match s.split_once("::") {
-        Some((t, d)) => (t.trim().to_string(), d.trim().to_string()),
-        None => (s.trim().to_string(), String::new()),
+/// Parse `title`, `title :: done when` or `title :: done when :: check command`.
+pub fn parse_step(s: &str) -> NewStep {
+    let mut parts = s.splitn(3, "::").map(|p| p.trim().to_string());
+    NewStep {
+        title: parts.next().unwrap_or_default(),
+        done_when: parts.next().unwrap_or_default(),
+        check: parts.next().filter(|c| !c.is_empty()),
     }
 }
 
-pub fn create(store: &Store, title: &str, steps: &[(String, String)], force: bool) -> Result<String> {
+pub fn create(store: &Store, title: &str, steps: &[NewStep], force: bool) -> Result<String> {
     if title.trim().is_empty() {
         bail!("the plan needs a title");
     }
-    if steps.is_empty() || steps.iter().any(|(t, _)| t.trim().is_empty()) {
+    if steps.is_empty() || steps.iter().any(|s| s.title.trim().is_empty()) {
         bail!("the plan needs at least one step, and every step a title");
     }
     let mut note = String::new();
     if let Some(old) = store.load()? {
-        if !old.is_complete() && !force {
+        let open = old.steps.len() - old.count(Status::Done);
+        if open > 0 && !force {
             bail!(
-                "plan \"{}\" still has {} unfinished step(s); finish it, or replace it with force (the person's call)",
-                old.title,
-                old.steps.len() - old.count(Status::Done)
+                "plan \"{}\" still has {open} unfinished step(s); finish it first. Only the person can set it aside \
+                 (`ppd plan --force` in their terminal)",
+                old.title
             );
         }
-        let to = store.archive(&old)?;
-        note = format!("\nPrevious plan archived to {}", to.display());
+        if open > 0 {
+            note =
+                format!("\nPlan \"{}\" was set aside with {open} unfinished step(s); `ppd plans` lists it.", old.title);
+        }
     }
-    let plan = Plan::new(title, steps);
+    let plan = Plan::new(store.new_id(), title, steps);
     store.save(&plan)?;
+    store.set_active(&plan.id)?;
     Ok(format!("{}{note}", render(&plan)))
 }
 
-pub fn add_step(store: &Store, title: &str, done_when: &str) -> Result<String> {
-    if title.trim().is_empty() {
+/// Every plan, newest first, the active one marked.
+pub fn list(store: &Store) -> Result<String> {
+    let active = store.active_id();
+    let plans = store.list()?;
+    if plans.is_empty() {
+        return Ok("No plans yet.".into());
+    }
+    Ok(plans
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {}  {}  ({}/{} done{})",
+                if active.as_deref() == Some(&p.id) { "●" } else { " " },
+                p.id,
+                p.title,
+                p.count(Status::Done),
+                p.steps.len(),
+                match p.count(Status::Blocked) {
+                    0 => String::new(),
+                    n => format!(", {n} blocked"),
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Make another plan the one the agent works on (the person's call).
+pub fn open(store: &Store, id: &str) -> Result<String> {
+    let plans = store.list()?;
+    let matches: Vec<&Plan> = plans.iter().filter(|p| p.id.starts_with(id)).collect();
+    let plan = match matches.as_slice() {
+        [p] => *p,
+        [] => bail!("no plan {id} (see `ppd plans`)"),
+        _ => bail!("{id} matches {} plans; give more of the id", matches.len()),
+    };
+    store.set_active(&plan.id)?;
+    Ok(format!("Plan \"{}\" is now active.\n\n{}", plan.title, render(plan)))
+}
+
+pub fn add_step(store: &Store, step: &NewStep) -> Result<String> {
+    if step.title.trim().is_empty() {
         bail!("the step needs a title");
     }
     let mut plan = store.require()?;
     let id = plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-    plan.steps.push(crate::plan::Step::new(id, title, done_when));
+    plan.steps.push(crate::plan::Step::new(id, step));
     store.save(&plan)?;
     Ok(format!("Added step {id}.\n\n{}", render(&plan)))
 }
@@ -61,14 +107,29 @@ pub fn start(store: &Store, id: u32) -> Result<String> {
 }
 
 pub fn prove(store: &Store, id: u32, offer: &Offer) -> Result<String> {
-    store.require()?.step(id)?; // fail before running anything
-    let p = proof::collect(&store.root, offer)?;
+    let before = store.require()?;
+    let offer = match offer {
+        Offer::Check { outputs } => match &before.step(id)?.check {
+            Some(c) => Offer::Command { command: c.clone(), timeout: proof::DEFAULT_TIMEOUT, outputs: outputs.clone() },
+            None => bail!("step {id} has no check command; prove it with a command, file or commit"),
+        },
+        o => {
+            before.step(id)?; // fail before running anything
+            o.clone()
+        }
+    };
+    let p = proof::collect(store, id, &offer, before.created)?;
     let mut plan = store.require()?;
     let step = plan.step_mut(id)?;
     if step.status == Status::Pending {
         step.status = Status::Active;
     }
-    let mut msg = format!("{} proof for step {id}: {}", if p.ok { "Passing" } else { "FAILING" }, p.evidence.summary());
+    let kind = match (&p.evidence, p.ok) {
+        (Evidence::Note { .. }, _) => "Note",
+        (_, true) => "Passing proof",
+        (_, false) => "FAILING proof",
+    };
+    let mut msg = format!("{kind} for step {id}: {}", p.evidence.summary());
     if let Evidence::Command { output, .. } = &p.evidence {
         if !p.ok && !output.is_empty() {
             msg.push_str(&format!("\n\nOutput (last lines):\n{output}"));
@@ -177,7 +238,8 @@ pub fn verify(store: &Store, ids: &[u32]) -> Result<String> {
             continue;
         }
         for c in cmds {
-            let p = proof::collect(&store.root, &Offer::Command { command: c, timeout: proof::DEFAULT_TIMEOUT })?;
+            let offer = Offer::Command { command: c, timeout: proof::DEFAULT_TIMEOUT, outputs: Vec::new() };
+            let p = proof::collect(store, id, &offer, plan.created)?;
             let ok = p.ok;
             lines.push(format!("step {id}: {} {}", if ok { "✓" } else { "✗" }, p.evidence.summary()));
             let mut plan = store.require()?;
@@ -222,6 +284,9 @@ pub fn render(plan: &Plan) -> String {
         if !s.done_when.is_empty() {
             out.push_str(&format!("\n     done when: {}", s.done_when));
         }
+        if let Some(c) = &s.check {
+            out.push_str(&format!("\n     check: `{c}`"));
+        }
         if let Some(r) = &s.blocked_reason {
             out.push_str(&format!("\n     blocked: {r}"));
         }
@@ -251,6 +316,9 @@ pub fn next_action(plan: &Plan) -> Option<String> {
         step.title,
         or_unset(&step.done_when)
     );
+    if let Some(c) = &step.check {
+        msg.push_str(&format!(" Its check is `{c}`: prove it with `ppd prove {} --check`.", step.id));
+    }
     if let Some(r) = step.review.as_ref() {
         msg.push_str(&format!(" The person reopened it: {r}."));
     }
@@ -259,4 +327,53 @@ pub fn next_action(plan: &Plan) -> Option<String> {
          and mark it done. If you cannot finish it, mark it blocked with the reason and tell the person.",
     );
     Some(msg)
+}
+
+/// A step with its numbered proofs, or the content of one proof's file (`file` counts from 1).
+pub fn show(store: &Store, step: u32, proof: Option<usize>, file: usize) -> Result<String> {
+    let plan = store.require()?;
+    let s = plan.step(step)?;
+    let Some(n) = proof else {
+        let mut out = format!("{} {}. {}", s.status.icon(), s.id, s.title);
+        if !s.done_when.is_empty() {
+            out.push_str(&format!("\ndone when: {}", s.done_when));
+        }
+        if let Some(c) = &s.check {
+            out.push_str(&format!("\ncheck: `{c}`"));
+        }
+        for (i, p) in s.proofs.iter().enumerate() {
+            out.push_str(&format!(
+                "\n\n#{} {} {}: {}",
+                i + 1,
+                if p.ok { "✓" } else { "✗" },
+                p.evidence.label(),
+                p.evidence.summary()
+            ));
+            for (j, (title, rel)) in p.viewables().iter().enumerate() {
+                let at = rel.as_ref().map_or("(not kept)".to_string(), |r| store.resolve(r).display().to_string());
+                out.push_str(&format!("\n   file {}: {title}  {at}", j + 1));
+            }
+        }
+        if s.proofs.is_empty() {
+            out.push_str("\n\nNo proofs yet.");
+        }
+        return Ok(out);
+    };
+    let p = s.proofs.get(n.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("step {step} has no proof #{n}"))?;
+    let views = p.viewables();
+    if views.is_empty() {
+        return Ok(format!("{}: {}", p.evidence.label(), p.evidence.summary()));
+    }
+    let (title, rel) =
+        views.get(file.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("proof #{n} has {} file(s)", views.len()))?;
+    let Some(rel) = rel else { bail!("{title} was too big to keep a copy of") };
+    let bytes = std::fs::read(store.resolve(rel))?;
+    Ok(match std::str::from_utf8(&bytes) {
+        Ok(t) => t.trim_end().to_string(),
+        Err(_) => format!(
+            "{title}: binary file, {}. Open it from the TUI (`ppd`) or at {}",
+            crate::plan::human_bytes(bytes.len() as u64),
+            store.resolve(rel).display()
+        ),
+    })
 }

@@ -1,6 +1,7 @@
 //! `ppd mcp`: a Model Context Protocol server on stdin/stdout. Each tool applies the same rules as the CLI.
 
 use crate::ops;
+use crate::plan::NewStep;
 use crate::plan::Store;
 use crate::proof::{Offer, DEFAULT_TIMEOUT};
 use anyhow::{bail, Context, Result};
@@ -29,22 +30,26 @@ fn tools() -> Vec<Value> {
     let new_step = json!({ "type": "object", "required": ["title", "done_when"], "properties": {
         "title": prop("string", "What to do, as an action"),
         "done_when": prop("string", "What proves it is done, checkable: e.g. `cargo test parser` passes, docs/api.md exists"),
+        "check": prop("string", "Optional command that proves the step (e.g. `cargo test parser`). When set, only a passing run of exactly this command counts"),
     }});
     vec![
-        json!({ "name": "plan_create", "description": "Start a plan: a title and ordered steps, each with what proves it done. Refuses while another plan has unfinished steps, unless force (only when the person asks).",
+        json!({ "name": "plan_create", "description": "Start a plan: a title and ordered steps, each with what proves it done. Refuses while the active plan has unfinished steps: finish it, or block steps you cannot do; only the person can set a plan aside.",
         "inputSchema": { "type": "object", "required": ["title", "steps"], "properties": {
             "title": prop("string", "The goal"),
             "steps": { "type": "array", "items": new_step.clone(), "minItems": 1 },
-            "force": prop("boolean", "Replace an unfinished plan (archived in .ppd/archive/)"),
         }}}),
+        json!({ "name": "plan_list", "description": "Every plan in this project, newest first; the active one is marked ●.",
+                "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "plan_status", "description": "The plan: every step with its status and proofs, and what to do next.",
                 "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "step_add", "description": "Append a step the plan missed.", "inputSchema": new_step }),
         json!({ "name": "step_start", "description": "Mark a step as the one you are working on.", "inputSchema": step_only.clone() }),
-        json!({ "name": "prove", "description": "Attach proof to a step. Give exactly one of: command (ppd runs it in the project root; passes on exit 0), file (path that must exist; its hash is recorded), commit (a git rev), note (recorded, never enough alone).",
+        json!({ "name": "prove", "description": "Attach proof to a step. Give exactly one of: check (run the step's check command), command (ppd runs it in the project root; passes on exit 0), file (path that must exist; its hash is recorded), commit (a git rev), note (recorded, never enough alone).",
         "inputSchema": { "type": "object", "required": ["step"], "properties": {
             "step": step_prop(),
+                    "check": prop("boolean", "Run the step's own check command (preferred when the step has one)"),
             "command": prop("string", "Shell command that proves the step, e.g. `cargo test parser`"),
+            "outputs": { "type": "array", "items": { "type": "string" }, "description": "With command or check: files the command writes (report.json, results.csv, screenshot.png...). Each must be written by this run; ppd keeps a copy for the person to review" },
             "timeout_secs": prop("integer", "Kill the command after this many seconds (default 600)"),
             "file": prop("string", "Path relative to the project root"),
             "commit": prop("string", "Commit sha or ref"),
@@ -66,40 +71,54 @@ fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
     a[k].as_str().filter(|s| !s.trim().is_empty()).with_context(|| format!("{k} is required"))
 }
 
+fn strings(v: &Value, key: &str) -> Vec<String> {
+    v[key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn new_step(s: &Value) -> NewStep {
+    let text = |k: &str| s[k].as_str().unwrap_or_default().trim().to_string();
+    NewStep { title: text("title"), done_when: text("done_when"), check: Some(text("check")).filter(|c| !c.is_empty()) }
+}
+
 fn call_tool(store: &Store, name: &str, a: &Value) -> Result<String> {
     match name {
         "plan_create" => {
-            let steps: Vec<(String, String)> = a["steps"]
+            let steps: Vec<NewStep> = a["steps"]
                 .as_array()
                 .context("steps is required")?
                 .iter()
                 .map(|s| match s {
                     Value::String(t) => ops::parse_step(t),
-                    _ => (
-                        s["title"].as_str().unwrap_or_default().into(),
-                        s["done_when"].as_str().unwrap_or_default().into(),
-                    ),
+                    _ => new_step(s),
                 })
                 .collect();
-            ops::create(store, str_arg(a, "title")?, &steps, a["force"].as_bool() == Some(true))
+            ops::create(store, str_arg(a, "title")?, &steps, false)
         }
+        "plan_list" => ops::list(store),
         "plan_status" => {
             let plan = store.require()?;
             let next = ops::next_action(&plan).unwrap_or_else(|| "Nothing open.".into());
             Ok(format!("{}\n\n{next}", ops::render(&plan)))
         }
-        "step_add" => ops::add_step(store, str_arg(a, "title")?, a["done_when"].as_str().unwrap_or_default()),
+        "step_add" => {
+            str_arg(a, "title")?;
+            ops::add_step(store, &new_step(a))
+        }
         "step_start" => ops::start(store, step_arg(a)?),
         "prove" => {
+            if a["check"].as_bool() == Some(true) {
+                return ops::prove(store, step_arg(a)?, &Offer::Check { outputs: strings(a, "outputs") });
+            }
             let given: Vec<&str> =
                 ["command", "file", "commit", "note"].into_iter().filter(|k| a[*k].is_string()).collect();
             if given.len() != 1 {
-                bail!("give exactly one of command, file, commit or note");
+                bail!("give exactly one of check, command, file, commit or note");
             }
             let v = str_arg(a, given[0])?.to_string();
             let offer = match given[0] {
                 "command" => {
-                    Offer::Command { command: v, timeout: a["timeout_secs"].as_u64().unwrap_or(DEFAULT_TIMEOUT) }
+                    let timeout = a["timeout_secs"].as_u64().unwrap_or(DEFAULT_TIMEOUT);
+                    Offer::Command { command: v, timeout, outputs: strings(a, "outputs") }
                 }
                 "file" => Offer::File(v),
                 "commit" => Offer::Commit(v),

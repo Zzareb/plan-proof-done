@@ -39,8 +39,14 @@ fn hook(dir: &TempDir, event: &str, input: Value) -> Option<Value> {
     (!s.trim().is_empty()).then(|| serde_json::from_str(&s).unwrap())
 }
 
+/// What the person does in the TUI (step 0, `a`): validate what proves each step.
+fn validate(dir: &TempDir) {
+    plan_proof_done::ops::approve(&plan_proof_done::plan::Store::at(dir.path()), 0, "").unwrap();
+}
+
 fn plan(dir: &TempDir) {
     ok(dir, &["plan", "Ship it", "Write the file :: out.txt exists", "Make tests pass :: test -f out.txt"]);
+    validate(dir);
 }
 
 #[test]
@@ -92,6 +98,7 @@ fn reopen_needs_new_proof() {
 fn a_step_with_a_check_needs_that_exact_command() {
     let d = TempDir::new().unwrap();
     ok(&d, &["plan", "T", "Make out.txt :: the check passes :: test -f out.txt"]);
+    validate(&d);
     ok(&d, &["prove", "1", "--cmd", "true"]);
     assert!(err(&d, &["done", "1"]).contains("--check"), "an easier command does not count");
     let out = ok(&d, &["prove", "1", "--check"]);
@@ -173,6 +180,7 @@ fn replacing_an_unfinished_plan_needs_force() {
 fn plans_are_listed_and_kept() {
     let d = TempDir::new().unwrap();
     ok(&d, &["plan", "First", "a :: a.txt exists"]);
+    validate(&d);
     std::fs::write(d.path().join("a.txt"), "x").unwrap();
     ok(&d, &["prove", "1", "--file", "a.txt"]);
     ok(&d, &["done", "1"]);
@@ -235,6 +243,7 @@ fn guard_hook_protects_the_plan() {
         json!({ "tool_name": "Bash", "tool_input": { "command": "sed -i s/active/done/ .ppd/plan.json" } })
     )));
     assert!(deny(hook(&d, "guard", json!({ "tool_name": "Bash", "tool_input": { "command": "ppd approve 2" } }))));
+    assert!(deny(hook(&d, "guard", json!({ "tool_name": "Bash", "tool_input": { "command": "ppd validate" } }))));
     assert!(!deny(hook(
         &d,
         "guard",
@@ -278,8 +287,54 @@ fn mcp_server_plans_and_enforces() {
     assert!(replies[1]["result"]["tools"].as_array().unwrap().len() >= 8);
     assert_eq!(replies[2]["result"]["isError"], false);
     assert_eq!(replies[3]["result"]["isError"], true, "done without proof is refused");
-    assert_eq!(replies[5]["result"]["isError"], false);
-    assert!(replies[5]["result"]["content"][0]["text"].as_str().unwrap().contains("Every step is done"));
+    assert_eq!(replies[5]["result"]["isError"], true, "proven, but the person has not validated the proof");
+    assert!(replies[5]["result"]["content"][0]["text"].as_str().unwrap().contains("not validated"));
+    validate(&d);
+    assert!(ok(&d, &["done", "1"]).contains("Every step is done"));
+}
+
+#[test]
+fn step_zero_the_person_validates_what_proves_each_step() {
+    let d = TempDir::new().unwrap();
+    ok(&d, &["plan", "T", "Make out.txt :: out.txt exists", "Check it :: out.txt says hi :: grep -q hi out.txt"]);
+    let st = ok(&d, &["status"]);
+    assert!(
+        st.contains("0. Agree on what proves each step") && st.contains("waiting for the person to validate 2"),
+        "{st}"
+    );
+    std::fs::write(d.path().join("out.txt"), "hi").unwrap();
+    ok(&d, &["prove", "1", "--file", "out.txt"]);
+    assert!(err(&d, &["done", "1"]).contains("not validated"), "proven is not enough");
+    assert!(err(&d, &["validate"]).contains("needs a terminal"), "the agent cannot validate its own bar");
+
+    // The person sends the definitions back; Claude revises one; the person validates.
+    let store = plan_proof_done::plan::Store::at(d.path());
+    plan_proof_done::ops::reopen(&store, 0, "step 1 must check the content too").unwrap();
+    assert!(ok(&d, &["status"]).contains("sent back by the person: step 1 must check the content too"));
+    let stop = hook(&d, "stop", json!({})).unwrap();
+    assert!(stop["reason"].as_str().unwrap().contains("step_define"), "{stop}");
+    ok(&d, &["define", "1", "out.txt says hi", "--check", "grep -q hi out.txt"]);
+    validate(&d);
+    assert!(err(&d, &["done", "1"]).contains("--check"), "the new definition applies");
+    ok(&d, &["prove", "1", "--check"]);
+    ok(&d, &["done", "1"]);
+
+    // Changing a validated definition needs the person again.
+    ok(&d, &["define", "2", "anything goes", "--check", "true"]);
+    ok(&d, &["prove", "2", "--check"]);
+    assert!(err(&d, &["done", "2"]).contains("not validated"));
+}
+
+#[test]
+fn stop_hook_lets_claude_stop_when_only_the_person_can_move_on() {
+    let d = TempDir::new().unwrap();
+    ok(&d, &["plan", "T", "Make out.txt :: out.txt exists"]);
+    assert_eq!(hook(&d, "stop", json!({})).unwrap()["decision"], "block", "work to do first");
+    std::fs::write(d.path().join("out.txt"), "hi").unwrap();
+    ok(&d, &["prove", "1", "--file", "out.txt"]);
+    let out = hook(&d, "stop", json!({})).unwrap();
+    assert!(out.get("decision").is_none(), "{out}");
+    assert!(out["systemMessage"].as_str().unwrap().contains("validate"));
 }
 
 #[test]

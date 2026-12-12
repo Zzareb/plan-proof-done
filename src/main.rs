@@ -8,7 +8,8 @@ use std::io::{IsTerminal, Read};
 const LONG_ABOUT: &str = "\
 ppd: plans for coding agents where every step needs proof of done.
 
-The agent writes the plan as steps, each with what proves it is done. It cannot
+The agent writes the plan as steps, each with what proves it is done, and you
+validate those definitions (step 0) before any step can be done. It cannot
 mark a step done until ppd itself has checked the proof: a command ppd ran that
 exited 0 (and wrote the files it promised), a file that changed since the plan
 started, or a new commit. A note alone never counts. ppd keeps a copy of every
@@ -105,6 +106,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Rewrite what proves a step (its done-when and check); the person must validate it again
+    Define {
+        step: u32,
+        /// What proves the step is done
+        done_when: String,
+        /// The command that proves it ("" removes the check)
+        #[arg(long)]
+        check: Option<String>,
+    },
+    /// (Person) validate what proves each step (step 0), so the steps can be marked done
+    Validate,
     /// Mark a step as the one being worked on
     Start { step: u32 },
     /// Attach proof to a step (exactly one of --check, --cmd, --file, --commit, --note)
@@ -119,13 +131,13 @@ enum Cmd {
     },
     /// Re-run command proofs (of done steps, or the given ones); a failure reopens the step
     Verify { steps: Vec<u32> },
-    /// (Person) approve a step yourself and mark it done
+    /// (Person) approve a step yourself and mark it done (step 0: validate every step's proof)
     Approve {
         step: u32,
         #[arg(num_args = 0..)]
         note: Vec<String>,
     },
-    /// (Person) send a step back to the agent with what is missing
+    /// (Person) send a step back to the agent with what is missing (step 0: send the proof definitions back)
     Reopen {
         step: u32,
         #[arg(required = true, num_args = 1..)]
@@ -189,6 +201,11 @@ fn run() -> Result<i32> {
             ops::open(&store, &id)?
         }
         Cmd::Show { step, proof, file } => ops::show(&store, step, proof, file)?,
+        Cmd::Define { step, done_when, check } => ops::define(&store, step, &done_when, check.as_deref())?,
+        Cmd::Validate => {
+            person_only("validate")?;
+            ops::approve(&store, 0, "")?
+        }
         Cmd::Start { step } => ops::start(&store, step)?,
         Cmd::Prove(a) => {
             let offer = match (a.cmd, a.file, a.commit, a.note) {

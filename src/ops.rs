@@ -1,6 +1,6 @@
 //! Every change to the plan goes through here: the CLI, the MCP server and the TUI share the rules.
 
-use crate::plan::{now, Evidence, NewStep, Plan, Proof, Status, Store};
+use crate::plan::{now, Evidence, NewStep, Plan, Proof, Status, Store, STEP0};
 use crate::proof::{self, Offer};
 use anyhow::{bail, Result};
 
@@ -140,6 +140,9 @@ pub fn prove(store: &Store, id: u32, offer: &Offer) -> Result<String> {
     }
     step.proofs.push(p);
     msg.push_str(&match step.check_done() {
+        Ok(()) if step.validated_at.is_none() => {
+            format!("\nStep {id} is proven. It can be marked done once the person validates what proves it (step 0).")
+        }
         Ok(()) => format!("\nStep {id} can now be marked done."),
         Err(why) => format!("\nNot done yet: {why}"),
     });
@@ -155,6 +158,12 @@ pub fn done(store: &Store, id: u32) -> Result<String> {
     }
     if let Err(why) = step.check_done() {
         bail!("step {id} cannot be marked done: {why}");
+    }
+    if step.validated_at.is_none() {
+        bail!(
+            "step {id} is proven, but the person has not validated what proves it yet (step 0). \
+             Ask them to review it: in `ppd`, step 0, press a"
+        );
     }
     step.status = Status::Done;
     step.done_at = Some(now());
@@ -184,10 +193,52 @@ pub fn block(store: &Store, id: u32, reason: &str) -> Result<String> {
     Ok(format!("Step {id} blocked: {}\nTell the person what you need from them.", reason.trim()))
 }
 
-/// A person vouches for the step (human-only: the plugin's guard hook keeps the agent from running it).
-pub fn approve(store: &Store, id: u32, text: &str) -> Result<String> {
+/// Claude (re)writes what proves a step. The person has to validate it again (step 0).
+pub fn define(store: &Store, id: u32, done_when: &str, check: Option<&str>) -> Result<String> {
+    if done_when.trim().is_empty() {
+        bail!("say what proves the step is done");
+    }
     let mut plan = store.require()?;
     let step = plan.step_mut(id)?;
+    if step.status == Status::Done {
+        bail!("step {id} is already done");
+    }
+    step.done_when = done_when.trim().to_string();
+    if let Some(c) = check {
+        step.check = Some(c.trim().to_string()).filter(|c| !c.is_empty());
+    }
+    step.validated_at = None;
+    store.save(&plan)?;
+    Ok(format!(
+        "Step {id} now done when: {}{}\nThe person has to validate it (step 0) before the step can be done.",
+        done_when.trim(),
+        plan.step(id)?.check.as_ref().map(|c| format!(" (check `{c}`)")).unwrap_or_default()
+    ))
+}
+
+/// The person validates the proof definitions of every step not done yet (step 0).
+fn validate_all(store: &Store) -> Result<String> {
+    let mut plan = store.require()?;
+    let at = now();
+    let mut n = 0;
+    for s in plan.steps.iter_mut().filter(|s| s.status != Status::Done && s.validated_at.is_none()) {
+        s.validated_at = Some(at);
+        n += 1;
+    }
+    plan.proof_review = None;
+    store.save(&plan)?;
+    Ok(format!("Validated what proves {n} step(s)."))
+}
+
+/// A person vouches for the step (human-only: the plugin's guard hook keeps the agent from running it).
+/// Step 0 validates every step's definition of done.
+pub fn approve(store: &Store, id: u32, text: &str) -> Result<String> {
+    if id == 0 {
+        return validate_all(store);
+    }
+    let mut plan = store.require()?;
+    let step = plan.step_mut(id)?;
+    step.validated_at.get_or_insert_with(now);
     let text = if text.trim().is_empty() { "approved".to_string() } else { text.trim().to_string() };
     step.proofs.push(Proof { at: now(), ok: true, evidence: Evidence::Human { text } });
     step.status = Status::Done;
@@ -203,6 +254,14 @@ pub fn reopen(store: &Store, id: u32, note: &str) -> Result<String> {
         bail!("say what is missing, so the agent can fix it");
     }
     let mut plan = store.require()?;
+    if id == 0 {
+        plan.proof_review = Some(note.trim().to_string());
+        for s in plan.steps.iter_mut().filter(|s| s.status != Status::Done) {
+            s.validated_at = None;
+        }
+        store.save(&plan)?;
+        return Ok("Proof definitions sent back.".into());
+    }
     let step = plan.step_mut(id)?;
     step.status = Status::Active;
     step.review = Some(note.trim().to_string());
@@ -279,8 +338,18 @@ pub fn render(plan: &Plan) -> String {
             n => format!(", {n} blocked"),
         }
     );
+    let st0 = plan.step0_status();
+    out.push_str(&format!("\n{} 0. {STEP0}", st0.icon()));
+    match (&plan.proof_review, plan.unvalidated().count()) {
+        (Some(r), _) => out.push_str(&format!("\n     sent back by the person: {r}")),
+        (None, 0) => out.push_str("\n     validated by the person"),
+        (None, n) => out.push_str(&format!("\n     waiting for the person to validate {n} step(s)")),
+    }
     for s in &plan.steps {
         out.push_str(&format!("\n{} {}. {}", s.status.icon(), s.id, s.title));
+        if s.status != Status::Done && s.validated_at.is_none() {
+            out.push_str("  (proof not validated yet)");
+        }
         if !s.done_when.is_empty() {
             out.push_str(&format!("\n     done when: {}", s.done_when));
         }
@@ -307,7 +376,29 @@ pub fn render(plan: &Plan) -> String {
 
 /// What the agent must do next, or `None` when nothing is open.
 pub fn next_action(plan: &Plan) -> Option<String> {
-    let step = plan.open().find(|s| s.status == Status::Active).or_else(|| plan.open().next())?;
+    if let Some(r) = &plan.proof_review {
+        return Some(format!(
+            "The person sent back what proves the steps of \"{}\" (step 0): {r}. Revise each step's definition of \
+             done with step_define (`ppd define N \"done when\" --check \"cmd\"`), then ask them to validate it \
+             (in `ppd`, step 0, press a).",
+            plan.title
+        ));
+    }
+    if plan.waiting_on_person() {
+        return Some(format!(
+            "Every open step of \"{}\" is proven but waits for the person to validate what proves it (step 0). \
+             Tell them: run `ppd`, select step 0, press a.",
+            plan.title
+        ));
+    }
+    // Proven steps waiting for validation are not the next thing to work on.
+    let workable = |s: &&crate::plan::Step| s.validated_at.is_some() || s.check_done().is_err();
+    let step = plan
+        .open()
+        .filter(workable)
+        .find(|s| s.status == Status::Active)
+        .or_else(|| plan.open().find(workable))
+        .or_else(|| plan.open().next())?;
     let open = plan.open().count();
     let mut msg = format!(
         "Plan \"{}\" has {open} unfinished step(s). Next: step {} \"{}\"; done when: {}.",
@@ -321,6 +412,9 @@ pub fn next_action(plan: &Plan) -> Option<String> {
     }
     if let Some(r) = step.review.as_ref() {
         msg.push_str(&format!(" The person reopened it: {r}."));
+    }
+    if step.validated_at.is_none() {
+        msg.push_str(" The person has not validated what proves it yet (step 0): you can work on it and prove it, but it can only be marked done once they have.");
     }
     msg.push_str(
         " Do the work, then prove it (ppd prove / the prove tool: a command that passes, a file or a commit) \

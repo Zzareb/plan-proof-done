@@ -165,6 +165,10 @@ pub struct Step {
     pub review: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopened_at: Option<u64>,
+    /// When the person validated this step's definition of done (`done_when` and `check`).
+    /// Changing the definition clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_at: Option<u64>,
 }
@@ -181,6 +185,7 @@ impl Step {
             blocked_reason: None,
             review: None,
             reopened_at: None,
+            validated_at: None,
             done_at: None,
         }
     }
@@ -228,7 +233,13 @@ pub struct Plan {
     pub stop_blocks: u32,
     #[serde(default)]
     pub stop_fingerprint: String,
+    /// The person's note when they sent the proof definitions (step 0) back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_review: Option<String>,
 }
+
+/// Step 0 of every plan: agreeing on what proves each step. Claude writes it, the person validates it.
+pub const STEP0: &str = "Agree on what proves each step";
 
 impl Plan {
     pub fn new(id: String, title: &str, steps: &[NewStep]) -> Plan {
@@ -240,6 +251,7 @@ impl Plan {
             steps: steps.iter().enumerate().map(|(i, s)| Step::new(i as u32 + 1, s)).collect(),
             stop_blocks: 0,
             stop_fingerprint: String::new(),
+            proof_review: None,
         }
     }
 
@@ -267,10 +279,38 @@ impl Plan {
         self.steps.iter().filter(|s| s.status == st).count()
     }
 
-    /// Changes whenever a step changes status or gets a proof: progress, for the Stop hook.
+    /// Steps whose definition of done the person has not validated yet (done steps excluded).
+    pub fn unvalidated(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(|s| s.status != Status::Done && s.validated_at.is_none())
+    }
+
+    /// Step 0's status: done once every definition is validated, blocked when the person sent it back.
+    pub fn step0_status(&self) -> Status {
+        if self.unvalidated().next().is_none() {
+            Status::Done
+        } else if self.proof_review.is_some() {
+            Status::Blocked
+        } else {
+            Status::Active
+        }
+    }
+
+    /// Only the person can move on: every open step is proven and waits for its definition to be validated.
+    pub fn waiting_on_person(&self) -> bool {
+        self.proof_review.is_none()
+            && self.open().next().is_some()
+            && self.open().all(|s| s.validated_at.is_none() && s.check_done().is_ok())
+    }
+
+    /// Changes whenever a step changes status, definition or validation, or gets a proof: progress, for the Stop hook.
     pub fn fingerprint(&self) -> String {
         let evidence = |s: &Step| s.proofs.iter().filter(|p| !matches!(p.evidence, Evidence::Note { .. })).count();
-        self.steps.iter().map(|s| format!("{}{:?}{}", s.id, s.status, evidence(s))).collect::<Vec<_>>().join(",")
+        let def = |s: &Step| s.done_when.len() + s.check.as_ref().map_or(0, |c| c.len() + 1);
+        self.steps
+            .iter()
+            .map(|s| format!("{}{:?}{}/{}{}", s.id, s.status, evidence(s), def(s), s.validated_at.is_some()))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 }
 

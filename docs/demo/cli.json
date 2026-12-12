@@ -1,10 +1,1 @@
-[["sleep",0.5],["type","ppd status"],["sleep",0.3],["key","enter"],["sleep",2.5],
- ["type","ppd done 1"],["sleep",0.3],["key","enter"],["sleep",2.2],
- ["type","ppd prove 1 --cmd \"echo all tests pass\""],["sleep",0.3],["key","enter"],["sleep",1.8],
- ["type","ppd done 1"],["sleep",0.3],["key","enter"],["sleep",2.5],
- ["run","clear"],["sleep",0.3],
- ["type","ppd prove 1 --check"],["sleep",0.3],["key","enter"],["sleep",3.5],
- ["run","clear"],["sleep",0.3],
- ["type","git apply fix.patch   # the agent fixes the code"],["sleep",0.3],["key","enter"],["sleep",1.0],
- ["type","ppd prove 1 --check"],["sleep",0.3],["key","enter"],["sleep",2.0],
- ["type","ppd done 1"],["sleep",0.3],["key","enter"],["sleep",3.5]]
+[["sleep", 0.5], ["type", "ppd status"], ["sleep", 0.3], ["key", "enter"], ["sleep", 2.5], ["type", "ppd done 1"], ["sleep", 0.3], ["key", "enter"], ["sleep", 2.2], ["type", "ppd prove 1 --cmd \"echo all tests pass\""], ["sleep", 0.3], ["key", "enter"], ["sleep", 1.8], ["type", "ppd done 1"], ["sleep", 0.3], ["key", "enter"], ["sleep", 2.5], ["run", "clear"], ["sleep", 0.3], ["type", "ppd prove 1 --check"], ["sleep", 0.3], ["key", "enter"], ["sleep", 3.5], ["run", "clear"], ["sleep", 0.3], ["type", "git apply fix.patch   # the agent fixes the code"], ["sleep", 0.3], ["key", "enter"], ["sleep", 1.0], ["type", "ppd prove 1 --check"], ["sleep", 0.3], ["key", "enter"], ["sleep", 2.0], ["type", "ppd done 1"], ["sleep", 0.3], ["key", "enter"], ["sleep", 2.5], ["type", "ppd validate   # you, after reading step 0 in the TUI"], ["sleep", 0.3], ["key", "enter"], ["sleep", 1.5], ["type", "ppd done 1"], ["sleep", 0.3], ["key", "enter"], ["sleep", 3.5]]

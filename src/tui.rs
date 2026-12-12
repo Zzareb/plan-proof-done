@@ -145,11 +145,18 @@ impl App {
             Ok(p) => self.plan = p,
             Err(e) => self.msg = format!("{e:#}"),
         }
-        let n = self.plan.as_ref().map_or(0, |p| p.steps.len());
+        // Row 0 is step 0 (agreeing on what proves each step), then the plan's steps.
+        let n = self.plan.as_ref().map_or(0, |p| p.steps.len() + 1);
         if self.steps.selected().is_none_or(|i| i >= n) {
-            // Start on the step being worked on.
-            let first_open = self.plan.as_ref().and_then(|p| p.steps.iter().position(|s| s.status.is_open()));
-            self.steps.select(if n == 0 { None } else { Some(first_open.unwrap_or(0)) });
+            // Start on step 0 while it waits for the person, else on the step being worked on.
+            let start = self.plan.as_ref().map(|p| {
+                if p.step0_status() != Status::Done {
+                    0
+                } else {
+                    p.steps.iter().position(|s| s.status.is_open()).map_or(1, |i| i + 1)
+                }
+            });
+            self.steps.select(if n == 0 { None } else { start });
         }
         self.fix_proof_sel();
     }
@@ -167,7 +174,11 @@ impl App {
     }
 
     fn step(&self) -> Option<&crate::plan::Step> {
-        self.plan.as_ref()?.steps.get(self.steps.selected()?)
+        self.plan.as_ref()?.steps.get(self.steps.selected()?.checked_sub(1)?)
+    }
+
+    fn on_step0(&self) -> bool {
+        self.plan.is_some() && self.steps.selected() == Some(0)
     }
 
     fn proof_rows(&self) -> Vec<Row> {
@@ -197,6 +208,9 @@ impl App {
     }
 
     fn selected_id(&self) -> Option<u32> {
+        if self.on_step0() {
+            return Some(0);
+        }
         self.step().map(|s| s.id)
     }
 
@@ -295,7 +309,7 @@ impl App {
                 _ => {}
             },
             Screen::Plan => {
-                let n_steps = self.plan.as_ref().map_or(0, |p| p.steps.len());
+                let n_steps = self.plan.as_ref().map_or(0, |p| p.steps.len() + 1);
                 let n_rows = self.proof_rows().len();
                 match code {
                     KeyCode::Char('q') => return false,
@@ -334,7 +348,7 @@ impl App {
                     },
                     KeyCode::Char('a') => self.act(|s, id| ops::approve(s, id, "approved in the TUI")),
                     KeyCode::Char('x') if self.selected_id().is_some() => self.input = Input::Reopen(String::new()),
-                    KeyCode::Char('v') => {
+                    KeyCode::Char('v') if !self.on_step0() => {
                         self.msg = "verifying…".into();
                         self.act(|s, id| ops::verify(s, &[id]));
                     }
@@ -392,6 +406,9 @@ impl App {
             Screen::Plan if self.focus == Focus::Proofs => {
                 " j/k proof  Enter view  Esc steps  a approve  x send back  v re-run  p plans  q quit"
             }
+            Screen::Plan if self.on_step0() => {
+                " j/k step  a validate what proves each step  x send it back with a note  p plans  q quit"
+            }
             Screen::Plan => {
                 " j/k step  Enter/Tab proofs  a approve  x send back with a note  v re-run  p plans  q quit"
             }
@@ -448,16 +465,21 @@ impl App {
             return;
         };
         let [left, right] = Layout::horizontal([Constraint::Percentage(36), Constraint::Percentage(64)]).areas(area);
-        let items: Vec<ListItem> = plan
-            .steps
-            .iter()
-            .map(|s| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{} ", s.status.icon()), Style::default().fg(color(s.status))),
-                    Span::raw(format!("{}. {}", s.id, s.title)),
-                ]))
-            })
-            .collect();
+        let st0 = plan.step0_status();
+        let mut items: Vec<ListItem> = vec![ListItem::new(Line::from(vec![
+            Span::styled(format!("{} ", st0.icon()), Style::default().fg(color(st0))),
+            Span::raw(format!("0. {}", crate::plan::STEP0)),
+        ]))];
+        items.extend(plan.steps.iter().map(|s| {
+            let mut spans = vec![
+                Span::styled(format!("{} ", s.status.icon()), Style::default().fg(color(s.status))),
+                Span::raw(format!("{}. {}", s.id, s.title)),
+            ];
+            if s.status != Status::Done && s.validated_at.is_none() {
+                spans.push(Span::styled(" ?", Style::default().fg(Color::Yellow)));
+            }
+            ListItem::new(Line::from(spans))
+        }));
         let active = self.base.active_id().as_deref() == Some(&plan.id);
         let title = format!(
             " {}{} ({}/{} done) ",
@@ -472,6 +494,10 @@ impl App {
             .highlight_style(Style::default().add_modifier(hl));
         f.render_stateful_widget(list, left, &mut self.steps);
 
+        if self.on_step0() {
+            self.draw_step0(f, right, &plan);
+            return;
+        }
         let Some(s) = self.step().cloned() else { return };
         let mut info: Vec<Line> = vec![Line::styled(
             format!("{} {}. {}", s.status.icon(), s.id, s.title),
@@ -569,6 +595,47 @@ impl App {
         let skip = if title.contains("output of") { lines.len().saturating_sub(inner.height as usize) } else { 0 };
         let shown: Vec<Line> = lines.into_iter().skip(skip).collect();
         f.render_widget(Paragraph::new(shown).block(block.title(title)), prev_a);
+    }
+
+    /// Step 0: every step's definition of done, for the person to validate or send back.
+    fn draw_step0(&self, f: &mut Frame, area: Rect, plan: &Plan) {
+        let st = plan.step0_status();
+        let mut lines = vec![
+            Line::styled(
+                format!("{} 0. {}", st.icon(), crate::plan::STEP0),
+                Style::default().fg(color(st)).add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+        ];
+        let pending = plan.unvalidated().count();
+        lines.push(match (&plan.proof_review, pending) {
+            (Some(r), _) => Line::styled(format!("You sent it back: {r}"), Style::default().fg(Color::Red)),
+            (None, 0) => Line::styled("You validated what proves every step.", Style::default().fg(Color::Green)),
+            (None, n) => Line::styled(
+                format!("Claude wrote what proves each step. {n} wait for you: a validates them, x sends them back."),
+                Style::default().fg(Color::Yellow),
+            ),
+        });
+        lines.push(Line::raw(""));
+        for s in &plan.steps {
+            let (mark, style) = if s.status == Status::Done || s.validated_at.is_some() {
+                ("✓", Style::default().fg(Color::Green))
+            } else {
+                ("?", Style::default().fg(Color::Yellow))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{mark} "), style),
+                Span::styled(format!("{}. {}", s.id, s.title), Style::default().add_modifier(Modifier::BOLD)),
+            ]));
+            let dw = if s.done_when.is_empty() { "(not set)" } else { &s.done_when };
+            lines.push(Line::raw(format!("    done when: {dw}")));
+            match &s.check {
+                Some(c) => lines.push(Line::raw(format!("    check:     `{c}`"))),
+                None => lines.push(Line::styled("    check:     none (a command, file or commit will do)", dim())),
+            }
+        }
+        let block = Block::default().borders(Borders::ALL).title(" step 0: what proves each step ");
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
     }
 
     fn draw_viewer(&mut self, f: &mut Frame, area: Rect) {

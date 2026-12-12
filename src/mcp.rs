@@ -12,10 +12,12 @@ const PROTOCOL: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str =
     "Plans with proof of done. Before multi-step work, call plan_create with the steps and, for \
-each, what proves it is done (done_when). Work one step at a time: step_start, do the work, prove (a command ppd runs \
-itself, a file, or a commit; a note alone never counts), then step_done. step_done refuses a step without passing \
-proof. If you cannot finish a step, step_block with the reason and tell the person. While steps are open, Claude Code \
-keeps you working.";
+each, what proves it is done (done_when, and a check command when one fits). That definition is step 0: the person \
+validates it in the ppd TUI before any step can be marked done, and may send it back with a note; then revise it with \
+step_define. Work one step at a time: step_start, do the work, prove (the step's check, a command ppd runs itself, a \
+file, or a commit; a note alone never counts), then step_done. step_done refuses a step without passing proof or \
+without the person's validation. If you cannot finish a step, step_block with the reason and tell the person. While \
+steps are open, Claude Code keeps you working";
 
 fn prop(kind: &str, desc: &str) -> Value {
     json!({ "type": kind, "description": desc })
@@ -43,6 +45,12 @@ fn tools() -> Vec<Value> {
         json!({ "name": "plan_status", "description": "The plan: every step with its status and proofs, and what to do next.",
                 "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "step_add", "description": "Append a step the plan missed.", "inputSchema": new_step }),
+        json!({ "name": "step_define", "description": "Rewrite what proves a step (done_when, and optionally check). The person must validate it again (step 0) before the step can be done. Use it when they send the definitions back.",
+        "inputSchema": { "type": "object", "required": ["step", "done_when"], "properties": {
+            "step": step_prop(),
+            "done_when": prop("string", "What proves the step is done"),
+            "check": prop("string", "The command that proves it; empty removes the check"),
+        }}}),
         json!({ "name": "step_start", "description": "Mark a step as the one you are working on.", "inputSchema": step_only.clone() }),
         json!({ "name": "prove", "description": "Attach proof to a step. Give exactly one of: check (run the step's check command), command (ppd runs it in the project root; passes on exit 0), file (path that must exist; its hash is recorded), commit (a git rev), note (recorded, never enough alone).",
         "inputSchema": { "type": "object", "required": ["step"], "properties": {
@@ -104,6 +112,7 @@ fn call_tool(store: &Store, name: &str, a: &Value) -> Result<String> {
             str_arg(a, "title")?;
             ops::add_step(store, &new_step(a))
         }
+        "step_define" => ops::define(store, step_arg(a)?, str_arg(a, "done_when")?, a["check"].as_str()),
         "step_start" => ops::start(store, step_arg(a)?),
         "prove" => {
             if a["check"].as_bool() == Some(true) {

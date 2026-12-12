@@ -69,6 +69,8 @@ if [ "$1" = cli ]; then
 else
   # An earlier, finished plan, so the plan list has some history.
   ppd plan "Set up the shop" "Write cart.py :: cart.py exists" >/dev/null
+  # `ppd validate` is the person's and needs a terminal: give it one.
+  python3 -c 'import pty; pty.spawn(["ppd", "validate"])' >/dev/null
   touch cart.py; ppd prove 1 --file cart.py >/dev/null && ppd done 1 >/dev/null
   ppd plan "Add discount codes" \
     "Apply SAVE10 at checkout :: the tests pass :: $T" \

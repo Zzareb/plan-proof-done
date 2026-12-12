@@ -22,6 +22,14 @@ can check:
 - a file that must exist and be new or changed: `docs/export.md`
 - a commit made during this plan
 
+What proves each step is **step 0**: the person reads your definitions in the
+ppd TUI and validates them, or sends them back with a note. No step can be marked
+done before they validate it, so write definitions a skeptical reviewer would
+accept. If they send them back, revise each one with `step_define`
+(`ppd define N "done when" --check "cmd"`) and ask them to validate again.
+Changing a definition later also needs their validation. You can work on and
+prove steps while you wait.
+
 If a plan with unfinished steps exists, continue it. Replacing it (`force`) is the
 person's decision.
 
@@ -42,8 +50,8 @@ person's decision.
 
 ### Rules
 
-- Don't edit `.ppd/` by hand, and don't run `ppd approve`, `ppd reopen`, `ppd open`
-  or `ppd plan --force`: those are for the person (they need a terminal, and the
+- Don't edit `.ppd/` by hand, and don't run `ppd approve`, `ppd reopen`, `ppd open`,
+  `ppd validate` or `ppd plan --force`: those are for the person (they need a terminal, and the
   plugin's hooks refuse them). If a plan is unfinished, finish it or block the
   steps you cannot do; you cannot start another plan over it.
 - While steps are open, the Stop hook sends you back to work, naming the next step.

@@ -1,0 +1,7 @@
+[["sleep",0.5],["type","ppd"],["sleep",0.3],["key","enter"],["sleep",3.0],
+ ["key","j"],["sleep",3.5],["key","j"],["sleep",2.5],["key","j"],["sleep",3.5],
+ ["key","k"],["sleep",1.0],["key","enter"],["sleep",0.8],["key","j"],["sleep",0.5],["key","j"],["sleep",1.0],["key","enter"],["sleep",2.5],["key","esc"],["sleep",0.6],
+ ["key","j"],["sleep",1.0],["key","enter"],["sleep",3.0],["key","esc"],["sleep",0.6],["key","esc"],["sleep",0.6],
+ ["key","j"],["sleep",1.0],["key","enter"],["sleep",0.6],["key","enter"],["sleep",2.5],["key","esc"],["sleep",0.5],["key","esc"],["sleep",0.5],
+ ["key","x"],["sleep",0.5],["type","add the rule that codes are case-sensitive"],["sleep",0.5],["key","enter"],["sleep",2.0],
+ ["key","p"],["sleep",2.5],["key","q"],["sleep",0.5]]

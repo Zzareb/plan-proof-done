@@ -8,7 +8,8 @@ use std::io::{IsTerminal, Read};
 const LONG_ABOUT: &str = "\
 ppd: plans for coding agents where every step needs proof of done.
 
-The agent writes the plan as steps, each with what proves it is done. It cannot
+The agent writes the plan as steps, each with what proves it is done, and you
+validate those definitions (step 0) before any step can be done. It cannot
 mark a step done until ppd itself has checked the proof: a command ppd ran that
 exited 0 (and wrote the files it promised), a file that changed since the plan
 started, or a new commit. A note alone never counts. ppd keeps a copy of every
@@ -34,7 +35,7 @@ EXAMPLES
   ppd plans                                   every plan, the active one marked
   ppd show 3                                  a step's proofs and their files
   ppd show 3 1 --file 2                       print one proof file
-  ppd verify                                  re-run the command proofs of done steps
+  ppd verify                                  re-check the proofs of done steps
   ppd mcp                                     serve the plan as MCP tools
   claude mcp add ppd -- ppd mcp               use it from Claude Code without the plugin";
 
@@ -105,6 +106,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Rewrite what proves a step (its done-when and check); the person must validate it again
+    Define {
+        step: u32,
+        /// What proves the step is done
+        done_when: String,
+        /// The command that proves it ("" removes the check)
+        #[arg(long)]
+        check: Option<String>,
+    },
+    /// (Person) validate what proves each step (step 0), so the steps can be marked done
+    Validate,
+    /// (Person) remove a step from the plan
+    Remove { step: u32 },
+    /// (Person) accept the plan as it is after it was changed outside ppd, and sign it again
+    Trust,
     /// Mark a step as the one being worked on
     Start { step: u32 },
     /// Attach proof to a step (exactly one of --check, --cmd, --file, --commit, --note)
@@ -117,15 +133,15 @@ enum Cmd {
         #[arg(required = true, num_args = 1..)]
         reason: Vec<String>,
     },
-    /// Re-run command proofs (of done steps, or the given ones); a failure reopens the step
+    /// Re-check proofs (of done steps, or the given ones): re-run commands, compare files, look up commits; a failure reopens the step
     Verify { steps: Vec<u32> },
-    /// (Person) approve a step yourself and mark it done
+    /// (Person) approve a step yourself and mark it done (step 0: validate every step's proof)
     Approve {
         step: u32,
         #[arg(num_args = 0..)]
         note: Vec<String>,
     },
-    /// (Person) send a step back to the agent with what is missing
+    /// (Person) send a step back to the agent with what is missing (step 0: send the proof definitions back)
     Reopen {
         step: u32,
         #[arg(required = true, num_args = 1..)]
@@ -133,7 +149,7 @@ enum Cmd {
     },
     /// Serve the plan as MCP tools on stdin/stdout
     Mcp,
-    /// Claude Code hook handler: stop, guard or session-start (reads the hook JSON on stdin)
+    /// Claude Code hook handler: stop, guard, touch, resume or session-start (reads the hook JSON on stdin)
     Hook { event: String },
     /// Print instructions for coding agents (paste into AGENTS.md or CLAUDE.md)
     Guide,
@@ -189,6 +205,19 @@ fn run() -> Result<i32> {
             ops::open(&store, &id)?
         }
         Cmd::Show { step, proof, file } => ops::show(&store, step, proof, file)?,
+        Cmd::Define { step, done_when, check } => ops::define(&store, step, &done_when, check.as_deref())?,
+        Cmd::Remove { step } => {
+            person_only("remove")?;
+            ops::remove(&store, step)?
+        }
+        Cmd::Trust => {
+            person_only("trust")?;
+            ops::trust(&store)?
+        }
+        Cmd::Validate => {
+            person_only("validate")?;
+            ops::approve(&store, 0, "")?
+        }
         Cmd::Start { step } => ops::start(&store, step)?,
         Cmd::Prove(a) => {
             let offer = match (a.cmd, a.file, a.commit, a.note) {

@@ -2,16 +2,62 @@
   "description": "ppd: keep Claude working while plan steps are open, and keep the plan file out of reach of direct edits",
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "ppd hook session-start", "timeout": 10 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ppd hook session-start",
+            "timeout": 10
+          }
+        ]
+      }
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
-        "hooks": [{ "type": "command", "command": "ppd hook guard", "timeout": 10 }]
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ppd hook guard",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "ppd hook stop", "timeout": 10 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ppd hook stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "matcher": "ppd:resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ppd hook resume",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "mcp__.*ppd.*|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ppd hook touch",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }
